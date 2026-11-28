@@ -293,16 +293,26 @@ class Redirige(unittest.TestCase):
         import publicar
         archivos = main_base([{"id": "rance_a", "hasta": "2026-11-01"}, {"id": "rance_b", "hasta": "2026-11-24"}])
         avisos = []
-        primera = json.loads(publicar.regenerados(archivos, None, None, avisos, ahora=utc("2026-11-24T10:00:00"))
+        primera = json.loads(publicar.regenerados(archivos, particion.texto_json(CATALOGO), None, avisos, ahora=utc("2026-11-24T10:00:00"))
                              [publicar.RUTA_CANALES_MAIN])
         entrada = next(c for c in primera["canales"] if c["id"] == OTRO)
         self.assertEqual([{"id": "rance_b", "hasta": "2026-11-24", "cambio": "2026-11-24T10:00:00Z"},
                           {"id": "rance_a", "hasta": "2026-11-01", "cambio": "2026-11-24T10:00:00Z"}],
                          entrada["redirige"])
         # La siguiente vez, la hora es la de antes, no la nueva.
-        segunda = publicar.regenerados(archivos, None, particion.texto_json(primera), avisos,
+        segunda = publicar.regenerados(archivos, particion.texto_json(CATALOGO), particion.texto_json(primera), avisos,
                                        ahora=utc("2026-11-30T00:00:00"))
-        self.assertNotIn(publicar.RUTA_CANALES_MAIN, segunda)  # nada ha cambiado: no se reescribe
+        otra = next(c for c in json.loads(segunda[publicar.RUTA_CANALES_MAIN])["canales"] if c["id"] == OTRO)
+        self.assertEqual(entrada["redirige"], otra["redirige"])
+        # Un cambio nuevo lleva la hora nueva; los de antes, la suya.
+        archivos[f"canales/{OTRO}/canal.json"] = particion.texto_json({**json.loads(archivos[f"canales/{OTRO}/canal.json"]),
+            "idAnteriores": [{"id": "rance_a", "hasta": "2026-11-01"}, {"id": "rance_b", "hasta": "2026-11-24"},
+                             {"id": "rance_c", "hasta": "2026-11-30"}]})
+        tercera = publicar.regenerados(archivos, particion.texto_json(CATALOGO), segunda[publicar.RUTA_CANALES_MAIN],
+                                       avisos, ahora=utc("2026-11-30T08:00:00"))
+        otra = next(c for c in json.loads(tercera[publicar.RUTA_CANALES_MAIN])["canales"] if c["id"] == OTRO)
+        self.assertEqual(["2026-11-30T08:00:00Z", "2026-11-24T10:00:00Z", "2026-11-24T10:00:00Z"],
+                         [r["cambio"] for r in otra["redirige"]])
         # Sin `ahora` (llamadas antiguas), sin hora.
         self.assertNotIn("cambio", publicar.canales_para_main(archivos)[0].get("redirige", [{}])[0])
 
