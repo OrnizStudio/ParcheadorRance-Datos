@@ -42,6 +42,28 @@ def uid_de(carpeta: str, canal_json) -> str:
     return valor if uid_valido(valor) else carpeta
 
 
+def uid_escrito_tal_cual(datos, canal_json) -> bool:
+    """¿Va el `uid` de ese `canal.json` escrito tal cual en su texto (`"uid": "c-0123456789ab"`), sin escapes JSON
+    (un `0` escrito como barra invertida, `u` y `0030` dice lo mismo al leerlo, pero no es ese texto)? `datos` son los bytes del archivo y
+    `canal_json` lo leído de ellos. Sin `uid`, o con uno que no vale (eso lo dice `validar_canal`), no hay nada que
+    exigir.
+
+    Hace falta para que un `uid` no se reutilice nunca: `permisos.uid_usado_en` lo busca en el historial por su texto
+    (`git log -G<uid>`), y uno escrito con escapes no lo encontraría."""
+    uid = canal_json.get("uid") if isinstance(canal_json, dict) else None
+    if not uid_valido(uid):
+        return True
+    if not isinstance(datos, (bytes, bytearray)):
+        return False
+    return re.search(rb'"uid"\s*:\s*"' + re.escape(uid.encode("ascii")) + rb'"', bytes(datos)) is not None
+
+
+def motivo_uid_con_escapes(ruta: str) -> str:
+    return (f"`{ruta}` › `uid`: tiene que ir escrito tal cual, `\"uid\": \"…\"`, sin escapes JSON (`\\u…`) ni en la "
+            "clave ni en el valor: el robot busca los `uid` ya usados por su texto. Vuelve a guardarlo desde el "
+            "parcheador.")
+
+
 def uids_de(archivos: dict) -> dict:
     """{@: uid} de cada `canales/<@>/canal.json` de `archivos` ({ruta: bytes}); uno ilegible cuenta con su @."""
     resultado = {}
@@ -1157,6 +1179,10 @@ def _comprobar_un_canal(canal: str, archivos, rol: int, autor_id: int, leer, ids
                 continue
             if c.despues is not None and c.tamano > TOPES[resto]:
                 motivos.append(f"`{c.ruta}` pesa más de {TOPES[resto] // 1024} KB.")
+                continue
+            if resto == "canal.json" and c.despues is not None and not uid_escrito_tal_cual(c.despues, despues):
+                # Para todos, también para el Dueño: sin esto, `permisos.uid_usado_en` no lo vería en el historial.
+                motivos.append(motivo_uid_con_escapes(c.ruta))
                 continue
             if c.antes is None or c.despues is None:
                 if rol < 5:

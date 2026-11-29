@@ -382,6 +382,8 @@ def comprobar_canal_nuevo(sol: Solicitud, leer, autor_id, cuenta_de, creada_el, 
                                               canales.TOPES["miembros.json"])
     except canales.JsonMalo as error:
         return motivos + [str(error)]
+    if not canales.uid_escrito_tal_cual(leer(ruta_canal, "despues"), canal):
+        return motivos + [canales.motivo_uid_con_escapes(ruta_canal)]
     errores = canales.validar_canal(canal, c, ruta_canal)
     if not errores:
         errores = [f"`{ruta_canal}` › {m}" for m in canales.repositorios_ajenos(

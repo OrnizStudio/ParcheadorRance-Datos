@@ -138,8 +138,9 @@ class IdAnterioresEnMain(unittest.TestCase):
             {"id": "rance_2025", "hasta": "2026-11-01", "desde": "2025-01-01"}])
         canales_main = self.canales(archivos)
         self.assertEqual(["rance_viejo", "rance_2025"], canales_main["rance_es"]["idAnteriores"])
-        # Sin @ anteriores, la entrada es la de siempre (mismas claves).
-        self.assertEqual({"id", "uid", "estado", "verificado", "paquetes", "adultos"}, set(canales_main["viejo"]))
+        # Sin @ anteriores, la entrada es la de siempre (mismas claves; `arrobaReusada` porque aquí no hay historial).
+        self.assertEqual({"id", "uid", "estado", "verificado", "paquetes", "adultos", "arrobaReusada"},
+                         set(canales_main["viejo"]))
         # Y la app sigue leyendo un canales.json viejo sin el campo: es solo un campo más.
         self.assertNotIn("idAnteriores", canales_main["ornizen"])
 
@@ -163,7 +164,7 @@ class IdAnterioresEnMain(unittest.TestCase):
         sin = len(publicar._json({"esquema": 1, "versionCatalogo": publicar.lector_app.VERSION_MAXIMA,
                                   "canales": publicar.canales_para_main(archivos, con_anteriores=False)}))
         tope = publicar.TOPE_CANALES_MAIN
-        publicar.TOPE_CANALES_MAIN = sin + 10
+        publicar.TOPE_CANALES_MAIN = sin + 40  # los 29 bytes de `"anterioresIncompletos":true,` y poco más
         try:
             avisos = []
             cambios = publicar.regenerados(archivos, self.catalogo(), None, avisos)

@@ -18,7 +18,8 @@ a `main` (`Altas`, del historial de `main`). La propuesta no escribe fechas: si 
 no se mira, y por eso ninguna propuesta falla por cruzar la medianoche. Tampoco depende de `catalogo/canales.json`:
 si el anterior no se puede leer, no se pierde ni se reinicia nada.
 
-El @ viejo queda **bloqueado 24 horas** para todos, contadas desde la fusión del cambio. Pasadas las 24 h queda libre
+El @ viejo queda **bloqueado 24 horas** para todos, contadas desde la fusión del cambio: ni otro canal se muda a él,
+ni nadie lo pide como canal nuevo, ni el Dueño del programa crea a mano nada en su carpeta. Pasadas las 24 h queda libre
 para cualquiera, también para el propio canal (que, si no es el Dueño, tiene además su límite de 30 días), y se juzga
 como un @ nuevo cualquiera. Mientras tanto, y hasta 90 días si nadie lo toma, `catalogo/canales.json` lo publica en
 `redirige` (`{ id, hasta, cambio }`, con el día y el instante de la fusión) para que la app muestre o busque el canal
@@ -110,6 +111,15 @@ class Altas:
         ordenes, instantes = self._por_arroba.get(arroba, ((), ()))
         i = len(ordenes) if antes_de is None else bisect.bisect_left(ordenes, antes_de)
         return (ordenes[i - 1], instantes[i - 1]) if i > 0 else None
+
+    def cuantas(self, arroba: str) -> int:
+        """Cuántas veces se ha añadido `canales/<arroba>/canal.json` a `main`. Una: ese @ solo lo ha tenido el canal
+        que lo tiene. Más de una: se borró (o se dejó) y se volvió a crear, así que antes fue de otro canal (o del
+        mismo, que ha vuelto: no se distingue). Ninguna: el historial no lo dice."""
+        try:
+            return len(self._por_arroba.get(arroba, ((), ()))[0])
+        except TypeError:
+            return 0
 
 
 def movida_a_medias(cambios):
@@ -307,6 +317,8 @@ def comprobar(viejo: str, nuevo: str, cambios, leer, despues_sueltos: dict, *, a
         return [str(error)]
     if not isinstance(antes, dict):
         return [f"`{ruta_vieja}` de `main` no se puede leer: hasta que el Dueño del programa lo arregle, su @ no cambia."]
+    if not canales.uid_escrito_tal_cual(datos_despues, despues):
+        return [canales.motivo_uid_con_escapes(ruta_nueva)]
 
     motivos = []
     if antes.get("estado") != "activo":

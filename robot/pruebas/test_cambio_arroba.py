@@ -1135,7 +1135,7 @@ class CanalesJsonAnterior(unittest.TestCase):
             for e in entradas.values():
                 self.assertNotIn("arrobaDesde", e)
                 self.assertLessEqual(set(e), {"id", "uid", "estado", "verificado", "paquetes", "adultos",
-                                              "idAnteriores", "redirige", "ultimoCambio"})
+                                              "idAnteriores", "redirige", "ultimoCambio", "arrobaReusada"})
             # `ultimoCambio` va también sin `idAnteriores` (si no cabe con ellos), y solo en quien ha cambiado.
             self.assertEqual({"rance_c": "2026-11-01T00:00:00Z"},
                              {cid: e["ultimoCambio"] for cid, e in entradas.items() if "ultimoCambio" in e})
@@ -1362,13 +1362,16 @@ class Topes(unittest.TestCase):
         try:
             # Un tope en el que cabe sin `idAnteriores`/`redirige` y no con ellos.
             sin = publicar.canales_para_main(archivos, con_anteriores=False, altas=historial)
+            # (Sin ellos lleva `anterioresIncompletos`, que también cuenta.)
             publicar.TOPE_CANALES_MAIN = len(publicar._json(
-                {"esquema": 1, "versionCatalogo": publicar.lector_app.VERSION_MAXIMA, "canales": sin}))
+                {"esquema": 1, "versionCatalogo": publicar.lector_app.VERSION_MAXIMA, "anterioresIncompletos": True,
+                 "canales": sin}))
             avisos = []
-            _, entradas = publicar_canales(archivos, None, AHORA, historial, avisos)
+            datos, entradas = publicar_canales(archivos, None, AHORA, historial, avisos)
         finally:
             publicar.TOPE_CANALES_MAIN = tope
         self.assertTrue(any("sin ellos" in a for a in avisos), avisos)
+        self.assertIs(True, json.loads(datos)["anterioresIncompletos"])
         self.assertNotIn("idAnteriores", entradas["rance_c"])
         self.assertNotIn("redirige", entradas["rance_c"])
         self.assertEqual("2026-11-01T00:00:00Z", entradas["rance_c"]["ultimoCambio"])
@@ -1478,6 +1481,8 @@ class Volumen(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.archivos = con_minima(main_migrado())
+        # El oficial, con un `canal.json` que sale como canal (si no, `canales.json` avisa de que está incompleto).
+        cls.archivos["canales/ornizen/canal.json"] = canal_bytes("ornizen")
         sucesos = [("ornizen", utc("2026-01-01T00:00:00"))]
         base = utc("2026-09-01T00:00:00")
         for i in range(cls.CUANTOS):

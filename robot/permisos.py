@@ -290,7 +290,14 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
     motivos += _comprobar_tamanos(cambios, permisos)
 
     main_sueltos = leer_sueltos("antes") if leer_sueltos is not None else {}
-    info = _canales_de(main_sueltos, _dejados(main_sueltos, altas, ahora))
+    dejados = _dejados(main_sueltos, altas, ahora)
+    info = _canales_de(main_sueltos, dejados)
+    # Las 24 h de un @ que un canal acaba de dejar valen para todos, también para el Dueño cuando crea un canal a
+    # mano (un cambio de @ y una solicitud de canal nuevo ya las miran por su lado): hasta entonces, nada se añade ni
+    # se cambia en su carpeta.
+    for arroba in sorted({canales.canal_de_la_ruta(c.ruta)[0] for c in de_canales if c.estado != "D"} & set(dejados)):
+        motivos.append(f"@{arroba} {_ocupado(arroba, {}, dejados)}. Vale para todos, también para el Dueño del "
+                       f"programa: hasta entonces no se crea nada en `canales/{arroba}/`.")
     try:
         reservados = listas.reservados(leer_main)
     except listas.ListaIlegible as error:
@@ -666,7 +673,19 @@ def _uids_mal(de_canales, main_sueltos: dict, leer, uid_usado=None) -> list:
     - el `uid` de un canal que existe no cambia (escribir el que ya tenía, su @ en uno de antes de los uid, sí vale);
     - un canal nuevo lleva un `uid` nuevo (`c-…`) que no es de otro canal ni lo ha sido nunca (`uid_usado`): así no se
       mueve un canal en dos pasos (borrarlo y crearlo en otro @ con su `uid`);
-    - tras la propuesta, ningún canal tiene el `uid` de otro."""
+    - tras la propuesta, ningún canal tiene el `uid` de otro.
+
+    Dos cosas que por eso no tienen arreglo, tampoco para el Dueño, sin cambiar la identidad del canal (a propósito: no
+    hay vía para ello):
+
+    - **deshacer el borrado de un canal**: volver a crear `canales/<@>/canal.json` es crear un canal nuevo, y su `uid`
+      de antes ya está usado (`uid_usado`); tiene que llevar uno sin estrenar, así que para la app es otro canal (y
+      `catalogo/canales.json` lo publica con `arrobaReusada`);
+    - **arreglar un `canal.json` ilegible de un canal con `uid` nuevo (`c-…`)**: de un `canal.json` que no se puede
+      leer no se sabe el `uid`, y cuenta su @ (`canales.uid_de`); el arreglo solo se acepta sin `uid` o con `uid` = su
+      @, no con el `c-…` que tenía. El canal sigue, pero con otra identidad (su @) para la app y para lo que le
+      apuntaba por `uid` (solicitudes, altas de juegos). Mientras está ilegible no sale en `catalogo/canales.json`,
+      que lleva `anterioresIncompletos`."""
     tocados = {}
     for c in de_canales:
         partes = c.ruta.split("/")
@@ -1954,7 +1973,10 @@ def uid_usado_en(revision: str, uid: str) -> bool:
     `canal.json` (los únicos donde el campo puede aparecer o desaparecer), y solo de esos se leen el archivo y el de
     sus padres, de una vez (`git cat-file --batch`). Si git falla, la copia no tiene el historial entero, hay
     demasiados candidatos o uno de esos `canal.json` no se puede leer, cuenta como usado: mejor pedir otro que repetir
-    uno."""
+    uno.
+
+    El texto vale porque el robot exige que el `uid` de todo `canal.json` que se añade o se cambia vaya escrito tal
+    cual, sin escapes JSON (`canales.uid_escrito_tal_cual`): así `-G<uid>` siempre lo encuentra."""
     if not isinstance(uid, str) or not canales.UID_NUEVO.match(uid):
         return True
     try:

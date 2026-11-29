@@ -7,7 +7,9 @@ Tras cada fusión en `main` (y a mano, o cuando el Dueño sube algo directamente
    (rama `robot/catalogo`) que se aprueba y se fusiona sola: su contenido sale entero de `main`, así que no hay nada
    que juzgar. Desde la fase D, en la misma propuesta y con la misma `versionCatalogo`, **`catalogo/canales.json`**:
    de cada canal, su `uid` (su identidad fija: el @ puede cambiar y acabar siendo de otro canal), lo que la app
-   necesita para fiarse de él (`estado`, `verificado`, `paquetes`, `adultos`) y, si los tiene, sus `idAnteriores`
+   necesita para fiarse de él (`estado`, `verificado`, `paquetes`, `adultos`), `arrobaReusada` si su @ ya fue de otro
+   canal (y, en la raíz, `anterioresIncompletos` si la app no puede fiarse de ver ahí todos los @ dejados) y, si los
+   tiene, sus `idAnteriores`
    (solo los @, para avisar al pedir un canal nuevo de uno que ya existió) y `redirige` (los @ que ha dejado hace
    poco, con el día y el instante de la fusión del cambio, para mostrarlo o buscarlo por su @ viejo). Está en
    `main`, que está protegida, así que de él sale la lista blanca de descargas de cada canal; `publicado` no. Como las propuestas que abre GitHub Actions no lanzan flujos de trabajo, el propio trabajo deja la
@@ -60,9 +62,11 @@ class ErrorPublicar(RuntimeError):
 # ───────────────────────────────────────── El catálogo de las ≤0.2.x ─────────────────────────────────────────
 
 RUTA_CANALES_MAIN = permisos.RUTA_CANALES_MAIN
-# Unos 590 bytes por canal en el peor caso (@ de 20, `bloqueado`, 3 repositorios de nombre máximo, los 23 de
-# `"uid":"c-0123456789ab",` y los 38 de `"ultimoCambio":"aaaa-mm-ddThh:mm:ssZ",`; sin `idAnteriores` ni `redirige`,
-# que se quitan si no cabe): 4 MB dan para unos 7 000, casi la mitad más de los 5 000 previstos. La app tiene el mismo tope (y `permisos` lo lee con él).
+# Unos 615 bytes por canal en el peor caso (@ de 20, `bloqueado`, 3 repositorios de nombre máximo, los 23 de
+# `"uid":"c-0123456789ab",`, los 38 de `"ultimoCambio":"aaaa-mm-ddThh:mm:ssZ",` y los 21 de `"arrobaReusada":true,`,
+# que sin historial llevan todas las filas; sin `idAnteriores` ni `redirige`, que se quitan si no cabe): 4 MB dan
+# para unos 6 800, un tercio más de los 5 000 previstos. `"anterioresIncompletos":true,` son 29 bytes, una sola vez.
+# La app tiene el mismo tope (y `permisos` lo lee con él).
 TOPE_CANALES_MAIN = permisos.TOPE_CANALES_MAIN
 
 
@@ -85,7 +89,14 @@ def canales_para_main(archivos: dict, con_anteriores: bool = True, ahora=None, a
     `cambio` (el instante UTC en que se fusionó el cambio, según el historial de `main`: `altas`) y `hasta` (su día).
     Sirve para mostrar o buscar el canal por su @ viejo (docs/canales.md §7.1) y para las 24 h de bloqueo. Un @ que ya
     es de otro canal no redirige: gana el canal. Sin `altas` no hay `redirige` (no se sabe cuándo fue ningún cambio).
-    Nada de esto se lee del `canales.json` anterior: si no se puede leer, no se pierde nada."""
+    Nada de esto se lee del `canales.json` anterior: si no se puede leer, no se pierde nada.
+
+    Con o sin `con_anteriores`, lleva `arrobaReusada: true` el canal cuyo @ ya existió en `main` antes de él: su
+    `canales/<@>/canal.json` se ha añadido más de una vez (`altas.cuantas`: alguien tomó un @ dejado, o el Dueño borró
+    el canal y otro pidió ese @). No distingue al canal que vuelve a su propio @ (A → B → A): la app busca antes por
+    `uid`. Sin historial seguro (sin `altas`, o si no dice cuándo se añadió ese `canal.json`) la llevan todas: ante
+    la duda, la app no le da a quien hoy tiene un @ lo que se instaló de ese @ cuando no había `uid`. Si no es así,
+    el campo no va."""
     entradas, _ = canales_publicados(archivos)
     uids = permisos.canales.uids_de(archivos)
     cuantos = {}
@@ -103,6 +114,8 @@ def canales_para_main(archivos: dict, con_anteriores: bool = True, ahora=None, a
             continue
         entrada = {"id": cid, "uid": uid, "estado": c["estado"], "verificado": c["verificado"],
                    "paquetes": c["paquetes"], "adultos": c["adultos"]}
+        if altas is None or altas.cuantas(cid) != 1:
+            entrada["arrobaReusada"] = True
         datos = archivos.get(f"canales/{cid}/canal.json")
         if altas is not None and datos is not None and b"idAnteriores" in datos and (
                 ultimo := permisos.cambio_arroba.ultimo_cambio_sabido(cid, _objeto(datos), altas)) is not None:
@@ -131,6 +144,25 @@ def _ids_anteriores(archivos: dict, cid: str) -> list:
 MAX_REDIRIGE = permisos.cambio_arroba.MAX_REDIRIGE
 
 
+def arrobas_con_canal_json(archivos: dict, rutas=None) -> set:
+    """Las carpetas de `canales/` que tienen un `canal.json` en `main` (valga o no como canal, y valga o no su nombre
+    como @): las de `archivos` más las de `rutas` (las rutas del árbol de `main`, `_rutas_de_canal_json`, que ve
+    también un `canal.json` que no es un archivo normal y por eso no está en `archivos`)."""
+    carpetas = set()
+    for ruta in (*archivos, *(rutas or ())):
+        partes = ruta.split("/") if isinstance(ruta, str) else ()
+        if len(partes) >= 3 and partes[0] == "canales" and partes[2] == "canal.json":
+            carpetas.add(partes[1])
+    return carpetas
+
+
+def _incompletos_de_main(datos):
+    """Lo que dice `anterioresIncompletos` en el `catalogo/canales.json` de `main` (False si no lo lleva; lo que no es
+    un booleano sale tal cual, y entonces no es igual a ninguno nuevo: se reescribe)."""
+    objeto = _objeto(datos) if datos is not None else None
+    return objeto.get("anterioresIncompletos", False) if objeto is not None else False
+
+
 def _canales_de_main(datos):
     """(versionCatalogo, canales) del `catalogo/canales.json` de `main`, o (None, None) si no hay o no se lee."""
     objeto = _objeto(datos) if datos is not None else None
@@ -140,7 +172,7 @@ def _canales_de_main(datos):
 
 
 def regenerados(archivos: dict, catalogo_main: bytes | None, canales_main: bytes | None, avisos: list | None = None,
-                ahora=None, altas=None):
+                ahora=None, altas=None, rutas_canales=None):
     """{ruta: bytes} de lo que hay que dejar en `main` (`catalogo.json` y `catalogo/canales.json`, siempre los dos y
     con la misma versión), o None si ya dicen lo mismo. Si solo cambian los canales, el catálogo sube de versión igual:
     la app usa `canales.json` solo si su versión es la del catálogo que tiene.
@@ -152,6 +184,13 @@ def regenerados(archivos: dict, catalogo_main: bytes | None, canales_main: bytes
     Los `idAnteriores` son solo una ayuda para la app: si con ellos no cabe, se escribe sin ellos (y se avisa), que
     la lista blanca importa más.
 
+    En la raíz va `anterioresIncompletos: true` cuando la app no puede fiarse de que ahí ve todos los @ dejados: si se
+    escribe sin `idAnteriores` porque no cabían, si algún `canales/<c>/canal.json` de `main` no sale como fila (no se
+    lee, no vale, repite el `uid` de otro, su carpeta no vale como @, no es un archivo normal…: `rutas_canales` son las
+    rutas del árbol de `main`, para ver también los que no están en `archivos`) o si no hay `altas` (no se sabe el
+    historial). Con ella la app no pasa a su `uid` lo instalado de antes de los `uid`: espera. Sin ninguno de esos
+    casos, el campo no va.
+
     `altas` son las `cambio_arroba.Altas` de `main` (cuándo fue cada cambio de @, para `redirige`) y `ahora` el
     instante de la publicación (un @ dejado hace más de 90 días ya no redirige). Del `canales.json` anterior solo se
     mira si dice lo mismo: ni los `uid` ni las horas de los cambios salen de él."""
@@ -159,27 +198,50 @@ def regenerados(archivos: dict, catalogo_main: bytes | None, canales_main: bytes
     canales = canales_para_main(archivos, ahora=ahora, altas=altas, avisos=avisos)
     catalogo = catalogo_regenerado(archivos, catalogo_main)
 
-    def cabe(lista):
-        # El tamaño casi no depende de la versión: se mide con la mayor posible para no quedarse corto.
-        return len(_json({"esquema": 1, "versionCatalogo": lector_app.VERSION_MAXIMA, "canales": lista})) <= TOPE_CANALES_MAIN
+    def documento(version, lista, incompletos):
+        raiz = {"esquema": 1, "versionCatalogo": version}
+        if incompletos:
+            raiz["anterioresIncompletos"] = True
+        raiz["canales"] = lista
+        return _json(raiz)
 
-    if not cabe(canales) and any("idAnteriores" in c for c in canales):
+    def cabe(lista, incompletos):
+        # El tamaño casi no depende de la versión: se mide con la mayor posible para no quedarse corto.
+        return len(documento(lector_app.VERSION_MAXIMA, lista, incompletos)) <= TOPE_CANALES_MAIN
+
+    # Los `canal.json` de `main` que no salen como fila: la app no ve sus @ ni los que dejaron.
+    fuera = sorted(arrobas_con_canal_json(archivos, rutas_canales) - {c["id"] for c in canales})
+    por_que = []
+    if altas is None:
+        por_que.append("no se ha podido leer el historial de `main`")
+    if fuera:
+        nombres = [f"@{a}" if permisos.canales.ID_CANAL.match(a) else "una carpeta cuyo nombre no vale como @"
+                   for a in fuera[:5]]
+        por_que.append(f"{len(fuera)} `canal.json` de `main` no sale(n) como canal (" + ", ".join(dict.fromkeys(nombres))
+                       + ("…" if len(fuera) > 5 else "") + ")")
+    if not cabe(canales, bool(por_que)) and any("idAnteriores" in c for c in canales):
         canales = canales_para_main(archivos, con_anteriores=False, altas=altas)
-        if cabe(canales) and avisos is not None:
+        por_que.append("no caben los `idAnteriores`")
+        if cabe(canales, True) and avisos is not None:
             avisos.append(f"`{RUTA_CANALES_MAIN}` pasaría de {TOPE_CANALES_MAIN // 1048576} MB con los `idAnteriores`: "
                           "se escribe sin ellos (el parcheador no avisará al pedir un @ que ya fue de otro canal).")
-    if not cabe(canales):
+    incompletos = bool(por_que)
+    if not cabe(canales, incompletos):
         if avisos is not None:
             avisos.append(f"`{RUTA_CANALES_MAIN}` pasaría de {TOPE_CANALES_MAIN // 1048576} MB ({len(canales)} canales): "
                           "no se actualiza, y el parcheador solo ofrece el canal oficial hasta que se arregle.")
         return None if catalogo is None else {permisos.RUTA_CATALOGO: catalogo}
     if catalogo is None:
         version = lector_app.leer(catalogo_main).get("versionCatalogo")
-        if canales_antes == canales and version_canales == version:
+        if canales_antes == canales and version_canales == version \
+                and _incompletos_de_main(canales_main) is incompletos:
             return None
         catalogo = catalogo_regenerado(archivos, catalogo_main, forzar=True)
     version = json.loads(catalogo)["versionCatalogo"]
-    datos = _json({"esquema": 1, "versionCatalogo": version, "canales": canales})
+    datos = documento(version, canales, incompletos)
+    if incompletos and avisos is not None:
+        avisos.append(f"`{RUTA_CANALES_MAIN}` sale con `anterioresIncompletos` (" + "; ".join(por_que) + "): hasta que "
+                      "se arregle, el parcheador no pasa a su `uid` lo instalado de antes de los `uid` (espera).")
     return {permisos.RUTA_CATALOGO: catalogo, RUTA_CANALES_MAIN: datos}
 
 
@@ -1000,6 +1062,20 @@ def _archivos_de_canales(revision: str) -> dict:
     return resultado
 
 
+def _rutas_de_canal_json(revision: str) -> list:
+    """Las rutas de `revision` que son el `canal.json` de una carpeta de `canales/` (o están dentro de algo que se
+    llama así), sea lo que sea: un archivo normal, un enlace simbólico, uno ejecutable, un submódulo, una carpeta… Lo
+    que no es un archivo normal no llega a `permisos.archivos_sueltos`, y `regenerados` tiene que saber que está."""
+    salida = _git("ls-tree", "-r", "-z", "--name-only", "--full-tree", revision, "--",
+                  permisos.canales.CARPETA_CANALES).decode("utf-8", errors="replace")
+    rutas = []
+    for ruta in salida.split("\0"):
+        partes = ruta.split("/")
+        if len(partes) >= 3 and partes[0] == "canales" and partes[2] == "canal.json":
+            rutas.append(ruta)
+    return rutas
+
+
 def _sueltos_de(revision: str) -> dict:
     """Los archivos sueltos de `revision` (antes de la migración, los de partir su `catalogo.json` en memoria), más los
     `canal.json` y los logos de los canales."""
@@ -1029,10 +1105,11 @@ def regenerar_catalogo(api, remoto: str, entorno, aviso) -> str:
         altas = permisos.altas_de_canales(base)
         if altas is None:
             avisos.append("No se ha podido leer del historial de `main` cuándo fue cada cambio de @: "
-                          f"`{RUTA_CANALES_MAIN}` sale sin `redirige`.")
+                          f"`{RUTA_CANALES_MAIN}` sale sin `redirige` y con `arrobaReusada` en todos los canales.")
         cambios = regenerados(archivos, _leer_de_git(base, permisos.RUTA_CATALOGO),
                               _leer_de_git(base, RUTA_CANALES_MAIN), avisos,
-                              ahora=datetime.datetime.now(datetime.timezone.utc), altas=altas)
+                              ahora=datetime.datetime.now(datetime.timezone.utc), altas=altas,
+                              rutas_canales=_rutas_de_canal_json(base))
         historial = historial_central(base, api, avisos)
         for texto in avisos:
             aviso(texto)
