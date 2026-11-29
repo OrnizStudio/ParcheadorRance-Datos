@@ -1,14 +1,14 @@
 {
   "esquema": 1,
-  "versionCatalogo": 38,
+  "versionCatalogo": 39,
   "launcher": {
-    "ultimaVersion": "0.4.3",
+    "ultimaVersion": "0.4.4",
     "versionMinima": "",
     "motivoUrgente": "",
-    "novedades": ["Ficha completa de cada canal: descripción, enlaces, proyectos y cifras", "Vista previa de la ficha tal como la ve la gente, y reordenar enlaces y proyectos", "Solicitar una edición nueva de un juego o un cambio en su ficha central", "El Dueño puede deshacer con un clic un cambio del Historial global"],
-    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.3/ParcheadorOrnizen-0.4.3-win-x64.zip",
-    "tamano": 26148076,
-    "hash": "blake3:f289f243a4eec822e7ea88fbb87d1502ac38f39bb25ded828655841da59a46c6"
+    "novedades": ["Los canales pueden cambiar de @: el antiguo queda bloqueado 24 horas y lleva al canal nuevo durante 90 días.", "Lo instalado y lo suscrito siguen al canal aunque cambie de @.", "Aceptar desde el parcheador una invitación a un canal.", "Aviso cuando un nombre se parece a otro por letras que se confunden (0 y O, l e I).", "El Modo equipo avisa si tu versión es demasiado antigua para editar."],
+    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.4/ParcheadorOrnizen-0.4.4-win-x64.zip",
+    "tamano": 26273482,
+    "hash": "blake3:0f4ff932233afac4b350c8a8d2602f86607067dd5367a01ae638de8d4b63d742"
   },
   "juegos": [
     {
