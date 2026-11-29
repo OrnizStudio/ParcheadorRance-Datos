@@ -60,6 +60,8 @@ import sueltos
 
 RUTA_CATALOGO = "catalogo/catalogo.json"
 RUTA_CANALES_MAIN = "catalogo/canales.json"
+# El tope de `catalogo/canales.json` (lo escribe `publicar`, que explica la cuenta; la app tiene el mismo): se lee con él.
+TOPE_CANALES_MAIN = 4 * 1024 * 1024
 # Lo más que puede ocupar el `grupo` de `programa/parcheador.json` que cambia un Administrador (JSON compacto).
 TOPE_GRUPO = 4096
 # Fase B: desde la migración, `catalogo.json` lo escribe el robot (trabajo `publicar`) a partir de los archivos sueltos.
@@ -140,17 +142,20 @@ RAIZ_LIBRE = ("juegos", "versionCatalogo")
 
 @dataclass(frozen=True)
 class Cambio:
-    """Un archivo que la propuesta añade (A), modifica (M) o borra (D)."""
+    """Un archivo que la propuesta añade (A), modifica (M) o borra (D). `sha_antes` y `sha_despues` son los SHA de su
+    blob en `main` y tras la propuesta, de `git diff --raw` (todo ceros o vacío si no existe en ese lado)."""
     ruta: str
     estado: str
     modo: str = "100644"
     tamano: int = 0
+    sha_antes: str = ""
+    sha_despues: str = ""
 
 
 def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_paquete=None, leer_archivo=None,
               ids_duenos=frozenset(), cuenta_de=None, rol_externo=None, leer_sueltos=None, hoy=None,
               cuentas=(), creada_el=None, solicitudes_abiertas=None, cuerpo=None, listar_main=None,
-              ahora=None) -> list:
+              ahora=None, listar_despues=None) -> list:
     """Devuelve los motivos por los que la propuesta no se acepta (lista vacía = se acepta).
 
     `antes` y `despues` son el texto de `catalogo/catalogo.json` en `main` y tras aplicar la propuesta
@@ -167,7 +172,9 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
     `cuerpo` es el texto de la propuesta (la marca `<!-- canal: <c> -->` de un cambio en la ficha central) y
     `listar_main(carpeta)` da {ruta: bytes} de los archivos de esa carpeta en `main` (`solicitudes/etiquetas/`).
     `ahora` es el instante en UTC (por defecto, el de ahora; con `hoy` y sin `ahora`, el principio de ese día): con él
-    se mira si un @ que ha dejado un canal sigue bloqueado (24 h, `cambio_arroba`).
+    se mira si un @ que ha dejado un canal sigue bloqueado (24 h, `cambio_arroba`). `listar_despues(carpeta)` da todas
+    las rutas bajo `carpeta` tras la propuesta: con él, un cambio de @ ve cualquier archivo que se quede en la carpeta
+    vieja.
     """
     if ahora is None:
         ahora = (datetime.datetime.combine(hoy, datetime.time(), datetime.timezone.utc) if hoy is not None
@@ -211,7 +218,7 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
     # Cambio de @ (docs/canales.md §7.1): mueve la carpeta entera de un canal a otro @. Se juzga entero aquí.
     if (movida := cambio_arroba.detectar(cambios)) is not None:
         return _sin_repetidos(_comprobar_cambio_arroba(*movida, cambios, leer, leer_main, permisos, leer_sueltos, hoy,
-                                                       bloqueados, listar_main, ahora))
+                                                       bloqueados, listar_main, ahora, listar_despues))
     # Solicitudes (fase D): una propuesta que pide algo que el autor no puede hacer directamente. Se juzga entera aquí.
     if not permisos.es_dueno:
         try:
@@ -611,7 +618,7 @@ def _comprobar_programa(sol, cambios, leer, permisos: Permisos, leer_sueltos, ho
 
 
 def _comprobar_cambio_arroba(viejo, nuevo, cambios, leer, leer_main, permisos: Permisos, leer_sueltos, hoy,
-                             bloqueados, listar_main=None, ahora=None) -> list:
+                             bloqueados, listar_main=None, ahora=None, listar_despues=None) -> list:
     ahora = ahora or datetime.datetime.now(datetime.timezone.utc)
     hoy = hoy or ahora.date()
     raros = [c.ruta for c in cambios if c.estado != "D" and c.modo != "100644"]
@@ -658,7 +665,7 @@ def _comprobar_cambio_arroba(viejo, nuevo, cambios, leer, leer_main, permisos: P
         viejo, nuevo, cambios, leer, despues_sueltos, autor_id=permisos.cuenta_id,
         rol=int(permisos.por_canal.get(viejo, Rol.NINGUNO)), es_dueno=permisos.es_dueno, hoy=hoy, existe=existe,
         parecido=lambda texto: listas.parecido(texto, reservados, existentes, verificados), bloqueados=bloqueados,
-        solicitud_abierta=solicitud_abierta)
+        solicitud_abierta=solicitud_abierta, listar_despues=listar_despues)
 
 
 def _ocupado(arroba, info, dejados):
@@ -758,7 +765,8 @@ def _canales_de(archivos_main: dict, dejados=None) -> dict:
             canal = None
         canal = canal if isinstance(canal, dict) else {}
         verificacion = canal.get("verificacion")
-        anteriores = [a.get("id") for a in canal.get("idAnteriores") or [] if isinstance(a, dict)
+        filas = canal.get("idAnteriores")
+        anteriores = [a.get("id") for a in (filas if isinstance(filas, list) else []) if isinstance(a, dict)
                       and isinstance(a.get("id"), str) and (dejados is None or a.get("id") in dejados)]
         resultado[partes[1]] = (canal.get("nombre") if isinstance(canal.get("nombre"), str) else partes[1],
                                 isinstance(verificacion, dict) and verificacion.get("verificado") is True, anteriores)
@@ -1824,7 +1832,8 @@ def traer(numero: int, cabeza: str) -> str:
 def leer_propuesta(base: str, cabeza: str):
     """Une la propuesta con `base` (el commit de `main` traído por `traer`, sin ejecutar nada) y devuelve lo que cambia.
 
-    Devuelve (cambios, catálogo antes, catálogo después, leer_archivo) o None si hay conflicto con `main`.
+    Devuelve (cambios, catálogo antes, catálogo después, leer_archivo, leer_sueltos, listar_despues) o None si hay
+    conflicto con `main`. Cada cambio lleva los SHA de su blob a los dos lados (`git diff --raw`).
     """
     union = git("merge-tree", "--write-tree", base, cabeza, comprobar_salida=False)
     if union.returncode != 0:
@@ -1835,12 +1844,12 @@ def leer_propuesta(base: str, cabeza: str):
     bruto = git("diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, arbol).stdout.decode()
     partes = bruto.split("\0")
     for i in range(0, len(partes) - 1, 2):
-        _, modo_nuevo, _, _, estado = partes[i].lstrip(":").split(" ")
+        _, modo_nuevo, sha_antes, sha_despues, estado = partes[i].lstrip(":").split(" ")
         ruta = partes[i + 1]
         tamano = 0
         if estado != "D":
             tamano = int(git("cat-file", "-s", f"{arbol}:{ruta}").stdout.decode().strip())
-        cambios.append(Cambio(ruta, estado[0], modo_nuevo, tamano))
+        cambios.append(Cambio(ruta, estado[0], modo_nuevo, tamano, sha_antes, sha_despues))
 
     def leer(revision):
         salida = git("show", f"{revision}:{RUTA_CATALOGO}", comprobar_salida=False)
@@ -1853,8 +1862,7 @@ def leer_propuesta(base: str, cabeza: str):
         tamano = git("cat-file", "-s", f"{revision}:{ruta}", comprobar_salida=False)
         if tamano.returncode != 0:
             return None
-        nombre = ruta.rsplit("/", 1)[-1]
-        tope = listas.TOPE_TROZO if listas.es_de_normas(ruta) else canales.TOPES.get(nombre, canales.TOPE_LOGO)
+        tope = tope_de_lectura(ruta)
         if int(tamano.stdout.decode().strip()) > tope:
             return b" " * (tope + 1)  # basta para que se rechace por tamaño
         return git("cat-file", "blob", f"{revision}:{ruta}").stdout  # también los logos: se mira qué son de verdad
@@ -1867,11 +1875,25 @@ def leer_propuesta(base: str, cabeza: str):
             guardados[revision] = archivos_sueltos(revision)
         return guardados[revision]
 
+    def listar_despues(carpeta):
+        """Todas las rutas bajo `carpeta` tras la propuesta (cualquier archivo, sin leerlo)."""
+        salida = git("ls-tree", "-r", "-z", "--name-only", "--full-tree", arbol, "--", carpeta, comprobar_salida=False)
+        return [r for r in salida.stdout.decode("utf-8", errors="replace").split("\0") if r]
+
     # `main` se lee con tolerancia (solo sirve para comparar); la propuesta, en bytes: `validar_catalogo` exige
     # UTF-8 estricto, como el parcheador.
     antes = leer(base)
     return (cambios, (antes.decode("utf-8", errors="replace") if antes is not None else None), leer(arbol), leer_archivo,
-            leer_sueltos)
+            leer_sueltos, listar_despues)
+
+
+def tope_de_lectura(ruta: str) -> int:
+    """Hasta cuántos bytes se lee un archivo de `canales/` (o de `normas/`, o `catalogo/canales.json`) para juzgarlo."""
+    if ruta == RUTA_CANALES_MAIN:
+        return TOPE_CANALES_MAIN
+    if listas.es_de_normas(ruta):
+        return listas.TOPE_TROZO
+    return canales.TOPES.get(ruta.rsplit("/", 1)[-1], canales.TOPE_LOGO)
 
 
 def archivos_sueltos(revision: str) -> dict:
@@ -2434,14 +2456,15 @@ def main() -> int:
         motivos = ["La propuesta choca con cambios que ya están publicados en `main`. Actualízala con lo "
                    "último de `main` y vuelve a subirla."]
     else:
-        cambios, antes, despues, leer_archivo, leer_sueltos = leido
+        cambios, antes, despues, leer_archivo, leer_sueltos, listar_despues = leido
         motivos = comprobar(cambios, antes, despues, permisos, prohibidos=prohibidos, leer_paquete=rutas_del_paquete,
                             leer_archivo=leer_archivo, ids_duenos=frozenset(ids_duenos), cuenta_de=cuenta_de,
                             rol_externo=rol_externo, leer_sueltos=leer_sueltos,
                             cuentas=[i for _, i in cuentas if i is not None], creada_el=creada_el,
                             solicitudes_abiertas=lambda etiqueta: abiertas_con(etiqueta, autor),
                             cuerpo=propuesta.get("body") or "", listar_main=lambda carpeta: archivos_de_carpeta(
-                                base, carpeta, solicitudes.TOPE_ARCHIVO, solicitudes.TOPE_ARCHIVOS_ETIQUETA))
+                                base, carpeta, solicitudes.TOPE_ARCHIVO, solicitudes.TOPE_ARCHIVOS_ETIQUETA),
+                            listar_despues=listar_despues)
         if not permisos.es_dueno:
             sol = solicitud_de(cambios, leer_archivo, leer_sueltos, propuesta.get("body") or "")
 

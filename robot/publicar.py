@@ -7,7 +7,8 @@ Tras cada fusión en `main` (y a mano, o cuando el Dueño sube algo directamente
    (rama `robot/catalogo`) que se aprueba y se fusiona sola: su contenido sale entero de `main`, así que no hay nada
    que juzgar. Desde la fase D, en la misma propuesta y con la misma `versionCatalogo`, **`catalogo/canales.json`**:
    de cada canal, lo que la app necesita para fiarse de él (`estado`, `verificado`, `paquetes`, `adultos`) y, si
-   los tiene, sus `idAnteriores` (solo los @, para avisar al pedir un canal nuevo de uno que ya existió). Está en
+   los tiene, sus `idAnteriores` (solo los @, para avisar al pedir un canal nuevo de uno que ya existió) y
+   `arrobaDesde` (desde cuándo tiene su @ actual, para saber si el canal de un @ es otro). Está en
    `main`, que está protegida, así que de él sale la lista blanca de descargas de cada canal; `publicado` no. Como las propuestas que abre GitHub Actions no lanzan flujos de trabajo, el propio trabajo deja la
    comprobación `permisos` en verde en ese commit antes de fusionarla.
 2. **Escribe la rama `publicado`**: `indice.json` y el índice por juego de Programa › Juegos originales,
@@ -58,35 +59,79 @@ class ErrorPublicar(RuntimeError):
 # ───────────────────────────────────────── El catálogo de las ≤0.2.x ─────────────────────────────────────────
 
 RUTA_CANALES_MAIN = permisos.RUTA_CANALES_MAIN
-# Unos 530 bytes por canal en el peor caso (@ de 20, `bloqueado` y 3 repositorios de nombre máximo): 4 MB dan para
-# unos 7 900, más del doble de los 5 000 previstos. La app tiene el mismo tope.
-TOPE_CANALES_MAIN = 4 * 1024 * 1024
+# Unos 570 bytes por canal en el peor caso (@ de 20, `bloqueado`, 3 repositorios de nombre máximo y los 37 de
+# `"arrobaDesde":"aaaa-mm-ddThh:mm:ssZ"`; sin `idAnteriores`, que se quitan si no cabe): 4 MB dan para unos 7 300,
+# casi la mitad más de los 5 000 previstos. La app tiene el mismo tope (y `permisos` lo lee con él).
+TOPE_CANALES_MAIN = permisos.TOPE_CANALES_MAIN
 
 
-def canales_para_main(archivos: dict, con_anteriores: bool = True, ahora=None, previas=None) -> list:
+def canales_para_main(archivos: dict, con_anteriores: bool = True, ahora=None, previas=None, antes=None) -> list:
     """Las entradas de `catalogo/canales.json`: cada canal con un `canal.json` válido en `main`, ordenados por id.
 
     Con `con_anteriores`, la de un canal que ha cambiado de @ lleva además `idAnteriores`: la lista de sus @ de antes
     (solo los que valen como @, sin repetir y sin el actual, en el orden de su `canal.json`), y `redirige`: los últimos
     (como mucho `MAX_REDIRIGE`) con el día en que se dejaron (`hasta`), para que la app lleve el @ viejo al nuevo los
     90 días siguientes (docs/canales.md §7.1). Cada fila lleva `cambio`, el instante (UTC) en que el robot vio el
-    cambio por primera vez: el de `previas` ({(canal, @, hasta): instante}, lo del `canales.json` anterior) si ya lo
-    tenía, o `ahora` si es nuevo (sin `ahora`, sin `cambio`). Con él cuentan las 24 h de bloqueo (`cambio_arroba`).
-    Un @ que ya es de otro canal no redirige: gana el canal. Un canal sin @ anteriores no lleva ninguno de los dos,
-    así que su entrada queda igual que antes; una app anterior no conoce `redirige` y lo ignora."""
+    cambio por primera vez: el de `previas` ({(canal, @, hasta): instante}, lo del `canales.json` anterior, buscado con
+    cualquiera de los @ que ha tenido el canal) si ya lo tenía, o `ahora` si es nuevo (sin `ahora`, sin `cambio`). Con
+    él cuentan las 24 h de bloqueo (`cambio_arroba`). Un @ que ya es de otro canal no redirige: gana el canal. Un canal
+    sin @ anteriores no lleva ninguno de los dos; una app anterior no conoce `redirige` y lo ignora.
+
+    Cada entrada lleva también (con o sin `con_anteriores`) `arrobaDesde`, el instante UTC desde el que el canal tiene
+    su @ actual (`_arroba_desde`; `antes` son las entradas del `canales.json` anterior)."""
     entradas, _ = canales_publicados(archivos)
     vivos = {ruta.split("/")[1] for ruta in archivos
              if ruta.startswith("canales/") and ruta.count("/") == 2 and ruta.endswith("/canal.json")}
     resultado = []
+    desde_antes = {e["id"]: e.get("arrobaDesde") for e in (antes if isinstance(antes, list) else [])
+                   if isinstance(e, dict) and isinstance(e.get("id"), str)}
     for cid, c in sorted(entradas.items()):
         entrada = {"id": cid, "estado": c["estado"], "verificado": c["verificado"], "paquetes": c["paquetes"],
                    "adultos": c["adultos"]}
+        if (desde := _arroba_desde(archivos, cid, ahora, previas or {}, cid in desde_antes, desde_antes.get(cid))):
+            entrada["arrobaDesde"] = desde
         if con_anteriores and (anteriores := _ids_anteriores(archivos, cid)):
             entrada["idAnteriores"] = anteriores
             if (recientes := _redirige(archivos, cid, vivos, ahora, previas or {})):
                 entrada["redirige"] = recientes
         resultado.append(entrada)
     return resultado
+
+
+def _arroba_desde(archivos: dict, cid: str, ahora, previas: dict, estaba: bool, anterior):
+    """`arrobaDesde` de un canal (`aaaa-mm-ddThh:mm:ssZ`), o None si no hay nada que valga.
+
+    - Se conserva el del `canales.json` anterior (`estaba` y `anterior`) si vale y el canal no ha cambiado de @ después
+      (el `hasta` de su última fila de `idAnteriores` no pasa de ese día) ni se ha creado después (otro canal que ha
+      tomado el @ antes de que se publicara el cambio del que lo dejó).
+    - Si no y tiene una última fila válida: la hora `cambio` apuntada de esa fila (como en `redirige`).
+    - Si no, si no estaba (canal nuevo, o recién llegado a ese @) o estaba con uno que vale pero ya no se puede
+      conservar: `ahora`.
+    - Si estaba sin uno que valga (el primer despliegue, o uno roto): el `hasta` de la última fila, o si no tiene, su
+      `creado`, a las 00:00Z.
+    Sin `ahora` (llamadas antiguas) solo se conserva."""
+    datos = archivos.get(f"canales/{cid}/canal.json")
+    canal = _objeto(datos) if datos is not None else None
+    filas = permisos.cambio_arroba.filas_validas(canal)
+    ultima = filas[-1] if filas else None
+    creado = permisos.cambio_arroba._fecha(canal.get("creado")) if canal is not None else None
+    valido = permisos.cambio_arroba.instante_exacto(anterior) if estaba else None
+    if valido is not None and (ultima is None or ultima[2] <= valido.date()) \
+            and (creado is None or creado <= valido.date()):
+        return anterior
+    if ahora is None:
+        return None
+    texto_hora = permisos.cambio_arroba.texto_hora
+    if ultima is not None:
+        nombres = permisos.cambio_arroba.nombres_del_canal(cid, canal)
+        if (hora := permisos.cambio_arroba.hora_previa(previas, nombres, ultima[0], ultima[1])) is not None:
+            return texto_hora(hora)
+    if not estaba or valido is not None:
+        return texto_hora(ahora)
+    dia = ultima[2] if ultima is not None else creado
+    if dia is None:
+        return None
+    return texto_hora(datetime.datetime.combine(dia, datetime.time(), datetime.timezone.utc))
 
 
 def _ids_anteriores(archivos: dict, cid: str) -> list:
@@ -113,6 +158,7 @@ def _redirige(archivos: dict, cid: str, vivos=frozenset(), ahora=None, previas=N
     canal = _objeto(datos) if datos is not None else None
     filas = canal.get("idAnteriores") if canal is not None else None
     vistos, resultado = set(), []
+    nombres = permisos.cambio_arroba.nombres_del_canal(cid, canal)
     for fila in reversed(filas if isinstance(filas, list) else []):
         anterior = fila.get("id") if isinstance(fila, dict) else None
         hasta = fila.get("hasta") if isinstance(fila, dict) else None
@@ -122,7 +168,7 @@ def _redirige(archivos: dict, cid: str, vivos=frozenset(), ahora=None, previas=N
             if anterior in vivos:
                 continue
             fila_nueva = {"id": anterior, "hasta": hasta}
-            cambio = (previas or {}).get((cid, anterior, hasta))
+            cambio = permisos.cambio_arroba.hora_previa(previas or {}, nombres, anterior, hasta)
             if cambio is None and ahora is not None:
                 cambio = ahora
             if cambio is not None:
@@ -155,7 +201,7 @@ def regenerados(archivos: dict, catalogo_main: bytes | None, canales_main: bytes
     la lista blanca importa más."""
     version_canales, canales_antes = _canales_de_main(canales_main)
     previas = permisos.cambio_arroba.horas_de_cambio(canales_antes)
-    canales = canales_para_main(archivos, ahora=ahora, previas=previas)
+    canales = canales_para_main(archivos, ahora=ahora, previas=previas, antes=canales_antes)
     catalogo = catalogo_regenerado(archivos, catalogo_main)
 
     def cabe(lista):
@@ -163,7 +209,7 @@ def regenerados(archivos: dict, catalogo_main: bytes | None, canales_main: bytes
         return len(_json({"esquema": 1, "versionCatalogo": lector_app.VERSION_MAXIMA, "canales": lista})) <= TOPE_CANALES_MAIN
 
     if not cabe(canales) and any("idAnteriores" in c for c in canales):
-        canales = canales_para_main(archivos, con_anteriores=False, ahora=ahora, previas=previas)
+        canales = canales_para_main(archivos, con_anteriores=False, ahora=ahora, previas=previas, antes=canales_antes)
         if cabe(canales) and avisos is not None:
             avisos.append(f"`{RUTA_CANALES_MAIN}` pasaría de {TOPE_CANALES_MAIN // 1048576} MB con los `idAnteriores`: "
                           "se escribe sin ellos (el parcheador no avisará al pedir un @ que ya fue de otro canal).")
@@ -442,9 +488,62 @@ def _fecha(valor):
     return valor if isinstance(valor, str) and len(valor) <= 40 else None
 
 
-def indice_por_juego(archivos: dict) -> dict:
+def arrobas_desde(canales_main) -> dict:
+    """{@: instante} de los `arrobaDesde` que valen en `catalogo/canales.json` (bytes); vacío si no hay o no se lee."""
+    objeto = _objeto(canales_main) if canales_main is not None else None
+    filas = objeto.get("canales") if objeto is not None else None
+    resultado = {}
+    for e in filas if isinstance(filas, list) else []:
+        if isinstance(e, dict) and isinstance(e.get("id"), str) \
+                and (hora := permisos.cambio_arroba.instante_exacto(e.get("arrobaDesde"))) is not None:
+            resultado[e["id"]] = hora
+    return resultado
+
+
+def _atribuidor(archivos: dict, desde: dict):
+    """La función (@, fecha) → canal al que se atribuye lo que se registró con ese @ (`alta.canal`), o None.
+
+    El @ de un canal puede haber sido de otro (que lo dejó al cambiar el suyo). Con fecha: si es del día de `arrobaDesde`
+    del canal que hoy lo tiene o posterior, es suyo; si es anterior, del canal que lo dejó en esa fecha o después
+    (siguiendo `idAnteriores`; puede ser él mismo, A→B→A), o de nadie. Sin `arrobaDesde`, de quien lo dejó en esa
+    fecha o después y, si nadie, del que lo tiene. Sin fecha: si otro canal lo tiene en sus `idAnteriores`, de ese (el
+    que lo dejó más tarde), no del que lo tiene hoy. Sin nada de esto, del propio @, como siempre."""
+    vivos, dejados = set(), {}
+    for ruta, datos in archivos.items():
+        partes = ruta.split("/")
+        if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json":
+            continue
+        vivos.add(partes[1])
+        for arroba, _, hasta in permisos.cambio_arroba.filas_validas(_objeto(datos)):
+            dejados.setdefault(arroba, []).append((hasta, partes[1]))
+
+    def atribuir(arroba, fecha_texto):
+        fecha = permisos.cambio_arroba._fecha(fecha_texto)
+        filas = dejados.get(arroba, [])
+        actual = arroba if arroba in vivos else None
+        otros = [f for f in filas if f[1] != actual]
+        if fecha is None:
+            return max(otros)[1] if otros else arroba
+        inicio = desde.get(arroba) if actual is not None else None
+        if inicio is not None and fecha >= inicio.date():
+            return actual
+        candidatos = [f for f in (filas if inicio is not None or actual is None else otros) if f[0] >= fecha]
+        if candidatos:
+            return min(candidatos)[1]
+        if actual is not None:
+            return None if inicio is not None else actual
+        return arroba
+    return atribuir
+
+
+def indice_por_juego(archivos: dict, desde: dict | None = None) -> dict:
     """{id: entrada} del índice de Programa › Juegos originales (§1.7), con todos los canales. Lo que no se puede
-    leer no entra (el robot ya rechaza que llegue a `main`; esto no debe caerse si llega)."""
+    leer no entra (el robot ya rechaza que llegue a `main`; esto no debe caerse si llega).
+
+    En `relacionados`, el `alta.canal` de un juego o una edición se atribuye con `_atribuidor` (`desde`: {@: instante}
+    de `arrobaDesde`, de `arrobas_desde`): lo que se registró con un @ antes de que lo tuviera el canal de hoy no es
+    suyo."""
+    atribuir = _atribuidor(archivos, desde or {})
     juegos, ediciones, parches = {}, {}, {}
     for ruta, datos in archivos.items():
         tipo = sueltos.tipo_de_ruta(ruta)
@@ -465,8 +564,8 @@ def indice_por_juego(archivos: dict) -> dict:
         lista = central.get("ediciones") if isinstance(central.get("ediciones"), list) else []
         eds = []
         relacion = {}
-        if alta and isinstance(alta.get("canal"), str):
-            relacion.setdefault(alta["canal"], set()).add("alta")
+        if alta and isinstance(alta.get("canal"), str) and (quien := atribuir(alta["canal"], alta.get("fecha"))):
+            relacion.setdefault(quien, set()).add("alta")
         for eid in lista:
             ed = ediciones.get(jid, {}).get(eid) if isinstance(eid, str) else None
             if ed is None:
@@ -474,8 +573,9 @@ def indice_por_juego(archivos: dict) -> dict:
             tiendas = ed.get("tiendas") if isinstance(ed.get("tiendas"), list) else []
             tienda = next((t.get("nombre") for t in tiendas if isinstance(t, dict) and isinstance(t.get("nombre"), str)), None)
             ed_alta = ed.get("alta") if isinstance(ed.get("alta"), dict) else None
-            if ed_alta and isinstance(ed_alta.get("canal"), str):
-                relacion.setdefault(ed_alta["canal"], set()).add("edicion")
+            if ed_alta and isinstance(ed_alta.get("canal"), str) \
+                    and (quien := atribuir(ed_alta["canal"], ed_alta.get("fecha"))):
+                relacion.setdefault(quien, set()).add("edicion")
             eds.append({"id": eid, "nombre": ed.get("nombre") if isinstance(ed.get("nombre"), str) else None,
                         "tienda": tienda, "alta": ed_alta})
         resumen_parches, total_versiones, ultima_total = [], 0, None
@@ -799,12 +899,12 @@ def _trozos(prefijo: str, clave: str, entradas: dict) -> dict:
     return {f"{prefijo}{t}.json": _json({"esquema": 1, clave: lista}) for t, lista in sorted(por_trozo.items())}
 
 
-def archivos_publicados(archivos: dict, catalogo: dict | None, main_sha: str, ahora: str) -> dict:
+def archivos_publicados(archivos: dict, catalogo: dict | None, main_sha: str, ahora: str, canales_main=None) -> dict:
     """{ruta: bytes} de la rama `publicado`: `indice.json`, `programa/juegos/<xx>.json` (fase B) y, para la app 0.3.0,
     `juegos/<xx>.json`, `detalle/<juego>/<canal>.json`, `canales/<xx>.json`, `logos/<canal>.<ext>` y
     `etiquetas.json`; desde la fase D, `miembros/<xx>.json`, `buscar-canales.json` y `retirados.json`. ErrorPublicar si algún archivo
-    pasa de 8 MB."""
-    resultado = _trozos("programa/juegos/", "juegos", indice_por_juego(archivos))
+    pasa de 8 MB. `canales_main` son los bytes de `catalogo/canales.json` de `main` (sus `arrobaDesde`)."""
+    resultado = _trozos("programa/juegos/", "juegos", indice_por_juego(archivos, arrobas_desde(canales_main)))
     canales, logos = canales_publicados(archivos)
     juegos, detalles = juegos_publicados(archivos, canales)
     resultado.update(_trozos("juegos/", "juegos", juegos))
@@ -1060,7 +1160,8 @@ def escribir_publicado(remoto: str, entorno, base: str, aviso) -> bool:
     except lector_app.JsonIlegible:
         catalogo = None
     ahora = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    nuevos = archivos_publicados(archivos, catalogo if isinstance(catalogo, dict) else None, base, ahora)
+    nuevos = archivos_publicados(archivos, catalogo if isinstance(catalogo, dict) else None, base, ahora,
+                                 _leer_de_git(base, RUTA_CANALES_MAIN))
     anterior = None
     if subprocess.run(["git", "fetch", "--quiet", remoto, f"+refs/heads/{RAMA_PUBLICADO}:refs/remotes/publicar/publicado"],
                       capture_output=True, env=entorno).returncode == 0:
