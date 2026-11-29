@@ -15,7 +15,7 @@ huella dactilar de cada archivo, con la que no se puede reconstruir el juego).
 | [`juegos/`](juegos/) | **Lo central de cada juego** (desde la fase B de los canales): `juegos/<juego>/juego.json` (títulos, sinopsis, imágenes, detección, quién lo dio de alta) y `juegos/<juego>/ediciones/<edición>.json` (nombre, huella, tiendas, lanzamiento). |
 | `canales/<canal>/` | Cada canal: `canal.json`, `miembros.json`, `lista-negra.json`, `ficha.json` (su ficha pública, opcional) y **`parches/<juego>.json`**, su parche de ese juego (visible, estado de la traducción, opciones, versiones, huellas parcheadas…). |
 | [`catalogo/catalogo.json`](catalogo/catalogo.json) | **El catálogo** que descarga el parcheador al abrirse (esquema 1). Desde la fase B **no se edita a mano**: lo escribe el robot juntando `juegos/` y `canales/ornizen/parches/`, `normas/etiquetas.json` y `programa/parcheador.json`. |
-| `catalogo/canales.json` | **Los canales para la app** (fase D): de cada canal, `id` (su @), `uid` (su identidad fija, ver «Identidad de un canal y cambio de @»), `estado`, `verificado`, `paquetes` (sus repositorios de paquetes: la lista blanca de descargas) y `adultos`; si ha cambiado de @, también `idAnteriores` (sus @ de antes) y `redirige` (`[{ id, hasta, cambio }]`: los que dejó en los últimos 90 días). Lo escribe el robot con el catálogo y con su misma `versionCatalogo`; la app solo lo usa si la versión coincide. **No se edita a mano**: una propuesta que lo cambie se rechaza, salvo si la hace el Dueño. Tope: 4 MB (unos 7 500 canales en el peor caso); si se pasara, no se actualiza y el catálogo se publica igual (la app se queda con el oficial). Cada repositorio de `paquetes` es de un solo canal (sin distinguir mayúsculas) y los de `OrnizStudio` solo los declara el oficial: el robot lo comprueba y, por si acaso, al publicar se quitan los repetidos. |
+| `catalogo/canales.json` | **Los canales para la app** (fase D): de cada canal, `id` (su @), `uid` (su identidad fija, ver «Identidad de un canal y cambio de @»), `estado`, `verificado`, `paquetes` (sus repositorios de paquetes: la lista blanca de descargas) y `adultos`; si ha cambiado de @, también `ultimoCambio` (el instante UTC de su último cambio de @), `idAnteriores` (sus @ de antes) y `redirige` (`[{ id, hasta, cambio }]`: los que dejó en los últimos 90 días). Lo escribe el robot con el catálogo y con su misma `versionCatalogo`; la app solo lo usa si la versión coincide. **No se edita a mano**: una propuesta que lo cambie se rechaza, salvo si la hace el Dueño. Tope: 4 MB (unos 7 000 canales en el peor caso); si se pasara, no se actualiza y el catálogo se publica igual (la app se queda con el oficial). Cada repositorio de `paquetes` es de un solo canal (sin distinguir mayúsculas) y los de `OrnizStudio` solo los declara el oficial: el robot lo comprueba y, por si acaso, al publicar se quitan los repetidos. |
 | `historial/central/<AAAA-MM>.json` | **El Historial global** (fase D9): una fila por cada juego nuevo, edición nueva o cambio en la ficha central que publica un canal (directo si está verificado, o aprobado por el Dueño): `fecha`, `canal`, `cuenta`, `cuentaId`, `tipo` (`juego`, `edicion` o `central`), `juego`, `directa`, `propuesta`, `commit` y `cambios` (cada archivo de `juegos/<juego>/` con sus campos de primer nivel que cambian, o `nuevo`, `borrado`, `cambiado`). Lo escribe el robot; **no se edita a mano** (solo el Dueño puede). Tope: 2 MB por mes; si se pasara, se quedan las filas más nuevas y `recortadas` dice cuántas faltan. |
 | Rama [`publicado`](../../tree/publicado) | Lo que genera el robot para el parcheador y el Modo equipo: `indice.json`, el índice por juego de Programa › Juegos originales y, desde la 0.3.0, los juegos, canales, logos y etiquetas en trozos. No se toca a mano. |
 | `catalogo/juegos/<juego>/` | Las imágenes de cada juego (icono, banner, fondo, logo, portada). El catálogo las nombra con rutas relativas a `catalogo/`. Solo valen `<tipo>.<ext>` o `<tipo>-<aaaammdd>-<hhmmss>.<ext>` (`.png`, `.jpg`, `.jpeg`, `.webp`), en minúsculas y sin subcarpetas. |
@@ -357,13 +357,15 @@ Si algo no se puede publicar (archivos que no se juntan, un catálogo que la app
 un tiempo, lo puede tomar otro canal; el `uid` no cambia nunca y no se repite.
 
 - **`uid` en `canal.json`**: `c-` y 12 hexadecimales en minúscula (`c-0123456789ab`). Lo genera el parcheador al
-  pedir el canal y el robot lo comprueba: la forma, que no sea el de otro canal y que no haya estado nunca en un
-  `canal.json` de `main` (tampoco el de un canal que ya no existe: lo busca en el historial de git). Un @ no puede
-  llevar `-`, así que ningún @ tiene forma de `uid`. **Una solicitud de canal nuevo sin `uid` se rechaza.**
+  pedir el canal y el robot lo comprueba: la forma, que no sea el de otro canal y que no haya sido nunca el `uid` de
+  un `canal.json` de `main` (tampoco el de un canal que ya no existe: lo busca en el historial de git, en el campo
+  `uid`; citarlo en una descripción no lo gasta). Un @ no puede llevar `-`, así que ningún @ tiene forma de `uid`.
+  **Un canal nuevo sin `uid` se rechaza**, lo pida quien lo pida y también si lo crea el Dueño a mano.
 - **Canales de antes de los `uid`**: no lo llevan escrito y su `uid` es su @. Si cambian de @, la propuesta lo
   escribe (`"uid": "<@ viejo>"`) y desde entonces va escrito.
-- **Nadie lo cambia**: fuera de un cambio de @, `uid` solo lo toca el Dueño del programa a mano, y ni él puede dejar
-  dos canales con el mismo. En un cambio de @ tiene que ir escrito y ser el de siempre, también si lo hace el Dueño.
+- **Nadie lo cambia, tampoco el Dueño**: el `uid` de un canal que existe no cambia en ninguna propuesta (lo único
+  que puede hacer el Dueño a mano es escribir el que ya tenía), y no puede haber dos canales con el mismo. En un
+  cambio de @ tiene que ir escrito y ser el de siempre.
 - `catalogo/canales.json` publica siempre `uid` en cada fila. Si en `main` hubiera dos canales con el mismo (solo
   con un arreglo a mano), no entra ninguno de los dos y el trabajo `publicar` avisa.
 
@@ -372,6 +374,13 @@ un tiempo, lo puede tomar otro canal; el `uid` no cambia nunca y no se repite.
 `canal.json` solo cambian `id`, `uid` (si no iba escrito) e `idAnteriores`, con una fila más al final:
 `{ "id": "<viejo>" }`.
 
+- **No hay otro camino, tampoco para el Dueño.** Una propuesta que quita un canal y crea otro (mezclada con otros
+  cambios, con más carpetas, a medias…) se rechaza: o es un cambio de @ con su forma exacta y cumple todas sus reglas
+  (versión mínima, 24 h, `uid` de siempre, `idAnteriores`, canal activo, carpeta nueva libre…), o no pasa. Hacerlo
+  en dos pasos (borrar el canal y crearlo después en otro @) tampoco sirve: un canal nuevo necesita un `uid` sin
+  estrenar. El Dueño solo está exento del límite de 30 días.
+- **La carpeta nueva tiene que estar libre del todo**: `canales/<nuevo>/` no puede existir en `main` con nada
+  dentro, aunque no tenga `canal.json`.
 - **Las fechas las pone el robot.** El día y la hora de un cambio son los de su fusión en `main`: salen del
   historial de git (cuándo se añadió `canales/<nuevo>/canal.json`), no de la propuesta. La fila nueva no lleva
   `hasta`; si lo trae (o `desde`), basta con que sea una fecha: no se mira. Ninguna propuesta falla por cruzar la
@@ -379,6 +388,9 @@ un tiempo, lo puede tomar otro canal; el `uid` no cambia nunca y no se repite.
   tenga.
 - **El @ viejo queda bloqueado 24 horas** desde la fusión, para todos (también para el Dueño); después queda libre
   para cualquiera. Mientras está bloqueado, tampoco vale un @ que se confunda con él.
+- **`ultimoCambio`** en `catalogo/canales.json`: el instante UTC (`aaaa-mm-ddThh:mm:ssZ`) de la fusión del último
+  cambio de @ del canal, el mismo con que el robot mide los 30 días. Sale aunque otro canal haya tomado ya el @ que
+  dejó (y aunque `redirige` ya no lo lleve). Un canal que nunca ha cambiado no lo lleva.
 - **`redirige`** en `catalogo/canales.json`: los @ que el canal dejó en los últimos 90 días (como mucho 4), con
   `cambio` (el instante UTC de la fusión) y `hasta` (su día). Sirve para mostrar o buscar el canal por su @ viejo. Si
   otro canal toma ese @, gana el canal y deja de redirigir; si dos canales lo han dejado, redirige al último que lo

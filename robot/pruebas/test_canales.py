@@ -343,7 +343,12 @@ class CanalJson(unittest.TestCase):
     def test_crear_o_borrar_un_canal_solo_el_dueno(self):
         self.assertIn("No eres miembro de @nuevo", proponer(ADMIN_ID, {"canales/nuevo/canal.json": self.canal(id="nuevo")})[0])
         self.assertIn("solo lo hace el Dueño", proponer(PROP_ID, {C: None})[0])
-        self.assertEqual([], proponer(DUENO_ID, {"canales/nuevo/canal.json": self.canal(id="nuevo", paquetes=[])}))
+        self.assertEqual([], proponer(DUENO_ID, {"canales/nuevo/canal.json": self.canal(id="nuevo", paquetes=[],
+                                                                                        uid="c-0123456789ab")}))
+        # También el Dueño: un canal nuevo lleva su `uid` nuevo (`c-…`), no el @ ni el de otro.
+        for uid in (None, "nuevo", "ornizen", "c-123"):
+            canal = self.canal(id="nuevo", paquetes=[], **({"uid": uid} if uid is not None else {}))
+            self.assertIn("`uid`", proponer(DUENO_ID, {"canales/nuevo/canal.json": canal})[0])
 
 
 class RutasYTopes(unittest.TestCase):

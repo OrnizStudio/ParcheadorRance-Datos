@@ -4,7 +4,8 @@ Lo hace el Propietario del canal (o el Dueño del programa), como mucho una vez 
 carpeta entera: borra todo `canales/<viejo>/` y añade lo mismo en `canales/<nuevo>/`, byte a byte, salvo
 `canal.json`, donde solo cambian `id` (el nuevo), `idAnteriores` (con una fila más al final, la del @ viejo:
 `{ "id": viejo }`) y `uid`, que tiene que ir escrito y ser el de siempre. El Dueño del programa no tiene el límite de
-30 días. Lo que se mueve se compara por el SHA de su blob (igual byte a byte, sin tope de tamaño), y no puede quedar
+30 días; todo lo demás (la versión mínima, las 24 h, el `uid`, la carpeta nueva libre, el canal activo…) vale también
+para él, y también si mueve el canal de otra forma (`movida_a_medias`, y `permisos._uids_mal` si lo hace en dos pasos). Lo que se mueve se compara por el SHA de su blob (igual byte a byte, sin tope de tamaño), y no puede quedar
 nada en `canales/<viejo>/`, ni siquiera un archivo suelto.
 
 **La identidad de un canal es su `uid`, no su @** (`canales.uid_de`): fijo desde que se crea y único en todo el
@@ -111,6 +112,21 @@ class Altas:
         return (ordenes[i - 1], instantes[i - 1]) if i > 0 else None
 
 
+def movida_a_medias(cambios):
+    """(@ que desaparece, @ que aparece) si la propuesta borra el `canal.json` de un canal y añade el de otro (los
+    primeros por orden), o None. Con `detectar` en None, es un canal que se mueve sin la forma de un cambio de @:
+    mezclado con otros cambios, con archivos que se quedan, con varias carpetas…"""
+    quitados, puestos = [], []
+    for c in cambios:
+        partes = c.ruta.split("/")
+        if len(partes) == 3 and partes[0] == "canales" and partes[2] == "canal.json":
+            if c.estado == "D":
+                quitados.append(partes[1])
+            elif c.estado == "A":
+                puestos.append(partes[1])
+    return (min(quitados), min(puestos)) if quitados and puestos else None
+
+
 def anteriores(canal_json) -> list:
     """Los @ de `idAnteriores` que valen como @, en su orden (del más antiguo al más reciente). Lo demás (otro tipo,
     un `id` raro) no cuenta y no tumba nada."""
@@ -138,6 +154,13 @@ def cambios_del_canal(cid: str, canal_json, altas: Altas | None, ahora: datetime
             tope, instante = alta
         yield arroba, tope, instante, alta is not None
         siguiente = arroba
+
+
+def ultimo_cambio_sabido(cid: str, canal_json, altas: Altas | None):
+    """El instante del último cambio de @ del canal si lo dice el historial; None si nunca ha cambiado o no se sabe."""
+    for _, _, instante, se_sabe in cambios_del_canal(cid, canal_json, altas, instante_minimo()):
+        return instante if se_sabe else None
+    return None
 
 
 def ultimo_cambio(cid: str, canal_json, altas: Altas | None, ahora: datetime.datetime):
@@ -261,16 +284,32 @@ def comprobar(viejo: str, nuevo: str, cambios, leer, despues_sueltos: dict, *, a
     if nuevo in bloqueados:
         return [f"@{nuevo} está bloqueado por el Dueño del programa."]
 
+    # La carpeta nueva no existe en `main`, con nada dentro (un canal sin `canal.json`, un parche suelto, un resto):
+    # tras la propuesta solo tiene lo que la propuesta añade.
+    anadidos = {c.ruta for c in cambios if c.estado == "A"}
+    carpeta_nueva = f"canales/{nuevo}/"
+    ya_estaban = [r for r in despues_sueltos if r.startswith(carpeta_nueva) and r not in anadidos]
+    if listar_despues is not None:
+        ya_estaban += [r for r in listar_despues(carpeta_nueva) if r.startswith(carpeta_nueva) and r not in anadidos]
+    ya_estaban += [carpeta_nueva + n for n in FIJOS if leer(carpeta_nueva + n, "antes") is not None]
+    if ya_estaban:
+        return [f"`{min(ya_estaban)}` ya está en `main`: la carpeta `{carpeta_nueva}` tiene que estar libre del todo "
+                f"para que un canal tome el @{nuevo}."]
+
+    datos_antes, datos_despues = leer(ruta_vieja, "antes"), leer(ruta_nueva, "despues")
+    if datos_antes is None or datos_despues is None:
+        return [f"`{ruta_vieja if datos_antes is None else ruta_nueva}` no existe: en un cambio de @ la carpeta se mueve "
+                "entera, con su `canal.json`."]
     try:
-        antes = canales.leer_json_estricto(leer(ruta_vieja, "antes"), ruta_vieja, canales.TOPES["canal.json"])
-        despues = canales.leer_json_estricto(leer(ruta_nueva, "despues"), ruta_nueva, canales.TOPES["canal.json"])
+        antes = canales.leer_json_estricto(datos_antes, ruta_vieja, canales.TOPES["canal.json"])
+        despues = canales.leer_json_estricto(datos_despues, ruta_nueva, canales.TOPES["canal.json"])
     except canales.JsonMalo as error:
         return [str(error)]
     if not isinstance(antes, dict):
         return [f"`{ruta_vieja}` de `main` no se puede leer: hasta que el Dueño del programa lo arregle, su @ no cambia."]
 
     motivos = []
-    if antes.get("estado") != "activo" and not es_dueno:
+    if antes.get("estado") != "activo":
         motivos.append(f"{arroba} no está activo: un canal retirado o en pausa no cambia de @.")
     if (problema := parecido(nuevo)):
         motivos.append(f"El @{nuevo} {problema}.")

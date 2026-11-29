@@ -60,9 +60,9 @@ class ErrorPublicar(RuntimeError):
 # ───────────────────────────────────────── El catálogo de las ≤0.2.x ─────────────────────────────────────────
 
 RUTA_CANALES_MAIN = permisos.RUTA_CANALES_MAIN
-# Unos 555 bytes por canal en el peor caso (@ de 20, `bloqueado`, 3 repositorios de nombre máximo y los 23 de
-# `"uid":"c-0123456789ab",`; sin `idAnteriores`, que se quitan si no cabe): 4 MB dan para unos 7 500, la mitad más de
-# los 5 000 previstos. La app tiene el mismo tope (y `permisos` lo lee con él).
+# Unos 590 bytes por canal en el peor caso (@ de 20, `bloqueado`, 3 repositorios de nombre máximo, los 23 de
+# `"uid":"c-0123456789ab",` y los 38 de `"ultimoCambio":"aaaa-mm-ddThh:mm:ssZ",`; sin `idAnteriores` ni `redirige`,
+# que se quitan si no cabe): 4 MB dan para unos 7 000, casi la mitad más de los 5 000 previstos. La app tiene el mismo tope (y `permisos` lo lee con él).
 TOPE_CANALES_MAIN = permisos.TOPE_CANALES_MAIN
 
 
@@ -74,6 +74,10 @@ def canales_para_main(archivos: dict, con_anteriores: bool = True, ahora=None, a
     la identidad del canal, lo que la app apunta para saber que un canal es el mismo aunque cambie de @ y que el que
     toma un @ dejado es otro. Dos canales con el mismo `uid` (el robot no lo acepta; solo podría llegar con un arreglo
     a mano) no entran ninguno de los dos, y se avisa: mejor fuera de la lista blanca que con la identidad de otro.
+
+    La de un canal que ha cambiado de @ lleva `ultimoCambio`: el instante UTC (`aaaa-mm-ddThh:mm:ssZ`) de la fusión
+    de su último cambio de @ según el historial de `main` (`altas`; el mismo dato con que se miden los 30 días),
+    aunque otro canal haya tomado ya el @ que dejó. Sin cambios (o sin historial que lo diga), sin el campo.
 
     Con `con_anteriores`, la de un canal que ha cambiado de @ lleva además `idAnteriores`: la lista de sus @ de antes
     (solo los que valen como @, sin repetir y sin el actual, en el orden de su `canal.json`), y `redirige`: los @ que
@@ -99,6 +103,10 @@ def canales_para_main(archivos: dict, con_anteriores: bool = True, ahora=None, a
             continue
         entrada = {"id": cid, "uid": uid, "estado": c["estado"], "verificado": c["verificado"],
                    "paquetes": c["paquetes"], "adultos": c["adultos"]}
+        datos = archivos.get(f"canales/{cid}/canal.json")
+        if altas is not None and datos is not None and b"idAnteriores" in datos and (
+                ultimo := permisos.cambio_arroba.ultimo_cambio_sabido(cid, _objeto(datos), altas)) is not None:
+            entrada["ultimoCambio"] = permisos.cambio_arroba.texto_hora(ultimo)
         if con_anteriores and (anteriores := _ids_anteriores(archivos, cid)):
             entrada["idAnteriores"] = anteriores
             if cid in redirige:
@@ -156,7 +164,7 @@ def regenerados(archivos: dict, catalogo_main: bytes | None, canales_main: bytes
         return len(_json({"esquema": 1, "versionCatalogo": lector_app.VERSION_MAXIMA, "canales": lista})) <= TOPE_CANALES_MAIN
 
     if not cabe(canales) and any("idAnteriores" in c for c in canales):
-        canales = canales_para_main(archivos, con_anteriores=False)
+        canales = canales_para_main(archivos, con_anteriores=False, altas=altas)
         if cabe(canales) and avisos is not None:
             avisos.append(f"`{RUTA_CANALES_MAIN}` pasaría de {TOPE_CANALES_MAIN // 1048576} MB con los `idAnteriores`: "
                           "se escribe sin ellos (el parcheador no avisará al pedir un @ que ya fue de otro canal).")

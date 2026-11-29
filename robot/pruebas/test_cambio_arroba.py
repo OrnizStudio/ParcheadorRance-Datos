@@ -430,7 +430,7 @@ class Uid(unittest.TestCase):
                 self.assertTrue(hay(juzgar(mover(main, en_canal=lambda c, o=otro: c.update(uid=o))), "no cambia nunca"))
             self.assertTrue(hay(juzgar(mover(main, en_canal=lambda c: c.pop("uid"))), "`uid`"))
 
-    def test_fuera_de_un_cambio_de_arroba_solo_lo_toca_el_dueno(self):
+    def test_fuera_de_un_cambio_de_arroba_no_lo_cambia_nadie(self):
         def editar(cambio, permisos=None, main=None):
             p = Propuesta(main if main is not None else main_base())
             p.cambiar(self.RUTA, cambio)
@@ -443,19 +443,262 @@ class Uid(unittest.TestCase):
         for cambio in (lambda c: c.pop("uid"), lambda c: c.update(uid="c-ffffffffffff"), lambda c: c.update(uid=OTRO)):
             motivos = editar(cambio, main=con_uid)
             self.assertTrue(hay(motivos, "`uid`: lo cambia el Dueño del programa"), motivos)
-        # El Dueño, a mano, sí (para arreglar algo); pero ni él deja dos canales con el mismo uid.
-        self.assertEqual([], editar(lambda c: c.update(uid=self.UID), DUENO))
+            # Tampoco el Dueño: el uid de un canal que existe no cambia.
+            self.assertTrue(hay(editar(cambio, DUENO, con_uid), "no cambia nunca"))
+        for cambio in (lambda c: c.update(uid=self.UID), lambda c: c.update(uid="ornizen"), lambda c: c.update(uid="otro_uid")):
+            self.assertTrue(hay(editar(cambio, DUENO), "tiene que seguir siendo `rance_es`"))
+        # Lo único que puede hacer el Dueño a mano es escribir el que ya tenía (su @, en un canal de antes de los uid).
         self.assertEqual([], editar(lambda c: c.update(uid=OTRO), DUENO))
-        self.assertTrue(hay(editar(lambda c: c.update(uid="ornizen"), DUENO), "ya es el `uid` de @ornizen"))
-        oficial_con_uid = main_base()
-        oficial_con_uid["canales/ornizen/canal.json"] = particion.texto_json(
-            {**json.loads(oficial_con_uid["canales/ornizen/canal.json"]), "uid": self.UID})
-        self.assertTrue(hay(editar(lambda c: c.update(uid=self.UID), DUENO, oficial_con_uid), "ya es el `uid` de @ornizen"))
-        # Un canal que el Dueño crea a mano sin `uid` cuenta con su @: tampoco puede ser el uid de otro.
-        p = Propuesta(main_base(uid="hecho_a_mano"))
-        p.poner("canales/hecho_a_mano/canal.json", canal_json("hecho_a_mano", nombre="A mano", paquetes=()))
-        p.poner("canales/hecho_a_mano/miembros.json", miembros())
-        self.assertTrue(hay(juzgar(p, DUENO), f"ya es el `uid` de @{OTRO}"))
+        self.assertEqual([], editar(lambda c: c.update(uid=self.UID, descripcion="Hola"), DUENO, con_uid))
+        # Uno con forma rara cuenta como no escrito (y `validar_canal` ya lo rechaza).
+        self.assertTrue(editar(lambda c: c.update(uid=5), DUENO))
+
+    def test_un_canal_que_el_dueno_crea_a_mano_lleva_un_uid_nuevo(self):
+        def crear(uid=None, main=None, uid_usado=None):
+            p = Propuesta(main if main is not None else main_base())
+            canal = canal_json("hecho_a_mano", nombre="A mano", paquetes=())
+            if uid is not None:
+                canal["uid"] = uid
+            p.poner("canales/hecho_a_mano/canal.json", canal)
+            p.poner("canales/hecho_a_mano/miembros.json", miembros())
+            return juzgar(p, DUENO, uid_usado=uid_usado)
+        self.assertEqual([], crear(self.UID))
+        self.assertEqual([], crear(self.UID, uid_usado=lambda uid: False))
+        self.assertTrue(hay(crear(), "un canal nuevo lleva su `uid`"))
+        # Ni el @ de nadie, ni el uid de un canal de antes (así no se «crea» en otro @ un canal que se acaba de borrar).
+        for malo in ("hecho_a_mano", OTRO, "ornizen", "de_uno_borrado", "", 5, ["x"], "C-0123456789AB", "x" * 100_000):
+            self.assertTrue(hay(crear(malo), "`uid`"), malo)
+        self.assertTrue(hay(crear(self.UID, main_base(uid=self.UID)), "ya es de otro canal"))
+        self.assertTrue(hay(crear(self.UID, uid_usado=lambda uid: True), "no se reutiliza"))
+
+
+class OtrosCaminos(unittest.TestCase):
+    """R1: mover un canal de cualquier otra forma (también el Dueño) pasa por las mismas reglas, o no pasa."""
+
+    VA_SOLO = "un cambio de @ va solo"
+    CERRADO = "todavía no está abierto"
+
+    def formas(self, main):
+        """Propuestas que mueven @rance_es a @rance_ib sin la forma exacta de un cambio de @."""
+        con_otro_cambio = mover(main)
+        con_otro_cambio.cambiar("canales/ornizen/canal.json", lambda c: c.update(descripcion="De paso"))
+        con_un_juego = mover(main)
+        con_un_juego.cambiar(JUEGO, lambda j: j.update(sinopsis="De paso"))
+        con_una_tercera = mover(main)
+        con_una_tercera.poner("canales/tercero/canal.json", {**canal_json("tercero", "Tercero", ()), "uid": "c-00000000aaaa"})
+        con_una_tercera.poner("canales/tercero/miembros.json", miembros())
+        modificado_en_la_nueva = mover(main)
+        modificado_en_la_nueva.antes = dict(main, **{f"canales/{NUEVO}/notas.txt": b"a"})
+        modificado_en_la_nueva.despues[f"canales/{NUEVO}/notas.txt"] = b"b"
+        return {"con otro canal tocado": con_otro_cambio, "con un juego tocado": con_un_juego,
+                "con una tercera carpeta": con_una_tercera,
+                "con un archivo modificado en la nueva": modificado_en_la_nueva}
+
+    def test_ninguna_forma_rara_pasa_ni_al_dueno_ni_con_la_version_abierta(self):
+        for minima in ("0.4.3", "0.4.4", FALTA):
+            for nombre, p in self.formas(main_base(minima=minima)).items():
+                for permisos in (DUENO, PROPIETARIO):
+                    with self.subTest(forma=nombre, minima=str(minima), dueno=permisos is DUENO):
+                        self.assertIsNone(cambio_arroba.detectar(p.cambios()))
+                        motivos = juzgar(p, permisos)
+                        self.assertEqual(1, len(motivos), motivos)
+                        self.assertIn(self.VA_SOLO, motivos[0])
+                        self.assertIn(f"@{OTRO}", motivos[0])
+
+    def test_con_la_forma_de_un_cambio_el_dueno_cumple_todas_las_reglas(self):
+        # Renombrar la carpeta sin más (sin `idAnteriores`, sin escribir el `uid`): tiene la forma, y se juzga entero.
+        def renombrar(main, en_canal=None):
+            p = Propuesta(main)
+            for ruta in [r for r in p.antes if r.startswith(f"canales/{OTRO}/")]:
+                datos = p.despues.pop(ruta)
+                if ruta.endswith("/canal.json"):
+                    canal = {**json.loads(datos), "id": NUEVO}
+                    (en_canal or (lambda c: None))(canal)
+                    datos = particion.texto_json(canal)
+                p.despues[ruta.replace(f"canales/{OTRO}/", f"canales/{NUEVO}/")] = datos
+            return p
+        cerrado = main_base(minima="0.4.3")
+        self.assertIn(self.CERRADO, juzgar(renombrar(cerrado), DUENO)[0])
+        self.assertIn(self.CERRADO, juzgar(mover(cerrado), DUENO)[0])
+        abierto = main_base()
+        motivos = juzgar(renombrar(abierto), DUENO)
+        self.assertTrue(hay(motivos, "`idAnteriores`: tiene que ser el de antes con una fila más"), motivos)
+        self.assertTrue(hay(motivos, f"`uid`: tiene que ser `{OTRO}`"), motivos)
+        self.assertTrue(hay(juzgar(renombrar(abierto, lambda c: c.update(uid="c-0123456789ab")), DUENO), "no cambia nunca"))
+        # Un canal retirado o bloqueado tampoco lo mueve el Dueño; ni a un @ recién dejado, ni a uno reservado.
+        self.assertTrue(hay(juzgar(mover(main_base(estado="retirado")), DUENO), "no está activo"))
+        bloqueado = main_base()
+        bloqueado.update(canales_bloqueados(OTRO))
+        self.assertTrue(hay(juzgar(mover(bloqueado), DUENO), "bloqueado"))
+        self.assertTrue(hay(juzgar(mover(con_orn_viejo(), nuevo="orn_viejo"), DUENO, ahora=utc("2026-11-25T09:59:59"),
+                                   altas=ALTAS_ORN), "bloqueado 24 horas"))
+        self.assertTrue(hay(juzgar(mover(nuevo="programa"), DUENO), "reservado por el programa"))
+        # Solo el `canal.json` de un @ a otro, un archivo que se queda, o borrar un canal y crear «otro» en la misma
+        # propuesta: tienen la forma de un cambio de @ y no cumplen sus reglas.
+        solo_canal_json = Propuesta(main_base())
+        solo_canal_json.despues[f"canales/{NUEVO}/canal.json"] = particion.texto_json(
+            {**json.loads(solo_canal_json.despues.pop(f"canales/{OTRO}/canal.json")), "id": NUEVO, "uid": OTRO})
+        se_queda_uno = mover(main_base())
+        se_queda_uno.despues[f"canales/{OTRO}/ficha.json"] = se_queda_uno.antes[f"canales/{OTRO}/ficha.json"]
+        borrar_y_crear_otro = Propuesta(main_base())
+        for ruta in [r for r in borrar_y_crear_otro.despues if r.startswith(f"canales/{OTRO}/")]:
+            del borrar_y_crear_otro.despues[ruta]
+        borrar_y_crear_otro.poner(f"canales/{NUEVO}/canal.json", {**canal_json(NUEVO, "Otro", ()), "uid": "c-00000000bbbb"})
+        borrar_y_crear_otro.poner(f"canales/{NUEVO}/miembros.json", miembros())
+        for p in (solo_canal_json, se_queda_uno, borrar_y_crear_otro):
+            self.assertIsNotNone(cambio_arroba.detectar(p.cambios()))
+            self.assertTrue(juzgar(p, DUENO))
+            cerrada = Propuesta(con_minima(dict(p.antes), "0.4.3"))
+            cerrada.despues = con_minima(dict(p.despues), "0.4.3")
+            self.assertIn(self.CERRADO, juzgar(cerrada, DUENO)[0])
+        # De los 30 días sí está exento (y solo de eso).
+        main = main_base([{"id": "rance_viejo"}])
+        historial = altas(("rance_viejo", "2026-01-01T00:00:00"), (OTRO, "2026-11-20T12:00:00"))
+        self.assertEqual([], juzgar(mover(main), DUENO, altas=historial))
+        self.assertTrue(hay(juzgar(mover(main), altas=historial), "una vez cada 30 días"))
+
+    def test_en_dos_pasos_tampoco(self):
+        # Paso 1: el Dueño borra el canal. Paso 2: lo «crea» en otro @ con su uid de siempre. El paso 2 no pasa.
+        main = main_base(uid="c-0123456789ab")
+        sin_canal = {r: d for r, d in main.items() if not r.startswith(f"canales/{OTRO}/")}
+
+        def crear(uid, uid_usado=lambda uid: uid == "c-0123456789ab", sobre=sin_canal):
+            p = Propuesta(dict(sobre))
+            canal = canal_json(NUEVO, nombre="El mismo de antes", paquetes=())
+            if uid is not None:
+                canal["uid"] = uid
+            p.poner(f"canales/{NUEVO}/canal.json", canal)
+            p.poner(f"canales/{NUEVO}/miembros.json", miembros())
+            return juzgar(p, DUENO, uid_usado=uid_usado)
+        self.assertTrue(hay(crear("c-0123456789ab"), "no se reutiliza"))
+        # El de un canal de antes de los uid (su @) tampoco: un canal nuevo solo lleva un `c-…` sin estrenar.
+        for viejo in (OTRO, NUEVO, None):
+            self.assertTrue(hay(crear(viejo), "`uid`"), viejo)
+        self.assertEqual([], crear("c-00000000ffff"))
+        # Y con la versión cerrada el canal nuevo de verdad sigue pudiéndose crear (no es un cambio de @).
+        self.assertEqual([], crear("c-00000000ffff", sobre=con_minima(dict(sin_canal), "0.4.0")))
+
+    def test_movida_a_medias(self):
+        def cambios(*pares):
+            return [Cambio(ruta, estado) for ruta, estado in pares]
+        self.assertIsNone(cambio_arroba.movida_a_medias([]))
+        self.assertIsNone(cambio_arroba.movida_a_medias(cambios(("canales/aaa/canal.json", "D"))))
+        self.assertIsNone(cambio_arroba.movida_a_medias(cambios(("canales/aaa/canal.json", "A"))))
+        self.assertIsNone(cambio_arroba.movida_a_medias(cambios(("canales/aaa/canal.json", "M"), ("canales/bbb/canal.json", "A"))))
+        self.assertIsNone(cambio_arroba.movida_a_medias(cambios(("canales/aaa/miembros.json", "D"), ("canales/bbb/miembros.json", "A"),
+                                                                ("canales/aaa/parches/canal.json", "D"), ("otra/bbb/canal.json", "A"))))
+        self.assertEqual(("aaa", "bbb"), cambio_arroba.movida_a_medias(cambios(
+            ("canales/zzz/canal.json", "D"), ("canales/aaa/canal.json", "D"), ("canales/ccc/canal.json", "A"),
+            ("canales/bbb/canal.json", "A"), ("juegos/x/juego.json", "M"))))
+        muchos = cambios(*[(f"canales/v{i:05}/canal.json", "D") for i in range(5000)],
+                         *[(f"canales/n{i:05}/canal.json", "A") for i in range(5000)])
+        self.assertEqual(("v00000", "n00000"), cambio_arroba.movida_a_medias(muchos))
+
+    def test_muchos_canales_movidos_a_la_vez(self):
+        main = main_base(minima="0.4.0")
+        p = Propuesta(main)
+        for i in range(200):
+            p.antes[f"canales/v{i:03}/canal.json"] = particion.texto_json(canal_json(f"v{i:03}", f"Canal {i}", ()))
+        p.despues = {r: d for r, d in p.antes.items() if not r.startswith("canales/v")}
+        for i in range(200):
+            p.despues[f"canales/n{i:03}/canal.json"] = particion.texto_json(
+                {**canal_json(f"n{i:03}", f"Canal {i}", ()), "uid": f"v{i:03}"})
+        motivos = juzgar(p, DUENO)
+        self.assertEqual(1, len(motivos), motivos[:3])
+        self.assertIn(self.VA_SOLO, motivos[0])
+
+
+class CarpetaNuevaLibre(unittest.TestCase):
+    """R2: `canales/<nuevo>/` no existe en `main`, con ningún archivo dentro (no solo sin `canal.json`)."""
+
+    def test_con_cualquier_archivo_dentro_no(self):
+        for resto in ("lista-negra.json", "parches/otro.json", "notas.txt", "a/b/c/d.bin", ".oculto", "vacío"):
+            for permisos in (PROPIETARIO, DUENO):
+                with self.subTest(resto=resto, dueno=permisos is DUENO):
+                    main = main_base()
+                    main[f"canales/{NUEVO}/{resto}"] = b"" if resto == "vacío" else b"{}"
+                    self.assertEqual((OTRO, NUEVO), cambio_arroba.detectar(mover(main).cambios()))
+                    motivos = juzgar(mover(main), permisos)
+                    self.assertEqual(1, len(motivos), motivos)
+                    self.assertIn(f"`canales/{NUEVO}/{resto}` ya está en `main`", motivos[0])
+        self.assertEqual([], juzgar(mover(main_base())))
+        # Si lo que hay se llama como algo de lo que llega, ya no es un archivo añadido: ni tiene forma de cambio de @.
+        for resto in ("miembros.json", "ficha.json", "parches/rance.json", LOGO):
+            main = main_base()
+            main[f"canales/{NUEVO}/{resto}"] = b"{}"
+            for permisos in (PROPIETARIO, DUENO):
+                self.assertTrue(juzgar(mover(main), permisos), resto)
+
+    def test_sin_la_lista_de_rutas_tambien_lo_ve_en_lo_que_sabe_leer(self):
+        # Sin `listar_despues` (llamadas antiguas): los archivos fijos y los sueltos (parches) se ven igual.
+        for resto in ("lista-negra.json", "parches/otro.json"):
+            main = main_base()
+            main[f"canales/{NUEVO}/{resto}"] = b"{}"
+            self.assertTrue(hay(juzgar(mover(main), listar=False), "ya está en `main`"), resto)
+
+    def test_muchos_o_una_carpeta_parecida(self):
+        main = main_base()
+        for i in range(3000):
+            main[f"canales/{NUEVO}/restos/{i:05}.bin"] = b"x"
+        motivos = juzgar(mover(main), DUENO)
+        self.assertEqual(1, len(motivos))
+        self.assertIn(f"`canales/{NUEVO}/restos/00000.bin` ya está", motivos[0])
+        # Otra carpeta que empieza igual no es la suya.
+        main = main_base()
+        main[f"canales/{NUEVO}x/notas.txt"] = b"x"
+        main[f"canales/{NUEVO[:-1]}/notas.txt"] = b"x"
+        self.assertEqual([], juzgar(mover(main)))
+
+
+class UltimoCambio(unittest.TestCase):
+    """R4: cada fila de `catalogo/canales.json` de un canal que ha cambiado de @ lleva `ultimoCambio`."""
+
+    def test_el_instante_de_la_fusion_aunque_otro_tome_el_arroba_dejado(self):
+        m = Mundo()
+        m.crear("vvv", "2026-06-01T00:00:00")
+        m.crear("ttt", "2026-06-01T00:00:00")
+        m.crear("quieto", "2026-06-01T00:00:00")
+        self.assertTrue(all("ultimoCambio" not in e for e in m.publicar("2026-06-02T00:00:00").values()))
+        self.assertEqual([], m.cambiar("vvv", "www", "2026-07-01T10:00:00"))
+        self.assertEqual("2026-07-01T10:00:00Z", m.publicar("2026-07-01T10:05:00")["www"]["ultimoCambio"])
+        self.assertEqual([], m.cambiar("ttt", "vvv", "2026-07-03T09:00:00"))
+        entradas = m.publicar("2026-07-03T09:05:00")
+        # @vvv ya es de T: V deja de redirigir, pero su último cambio sigue ahí (con él cuenta la app sus 30 días).
+        self.assertNotIn("redirige", entradas["www"])
+        self.assertEqual("2026-07-01T10:00:00Z", entradas["www"]["ultimoCambio"])
+        self.assertEqual("2026-07-03T09:00:00Z", entradas["vvv"]["ultimoCambio"])
+        self.assertNotIn("ultimoCambio", entradas["quieto"])
+        # Es el mismo dato con que el robot mide los 30 días.
+        for arroba in ("www", "vvv"):
+            canal = json.loads(m.archivos[f"canales/{arroba}/canal.json"])
+            self.assertEqual(entradas[arroba]["ultimoCambio"],
+                             cambio_arroba.texto_hora(cambio_arroba.ultimo_cambio(arroba, canal, m.altas(), AHORA)))
+        self.assertTrue(hay(m.cambiar("www", "zzz_v", "2026-07-31T09:59:59"), "cambió de @ el 2026-07-01 a las 10:00:00"))
+        self.assertEqual([], m.cambiar("vvv", "aaa", "2026-08-03T09:00:00"))
+        self.assertEqual([], m.cambiar("www", "vvv", "2026-08-05T09:00:00"))
+        entradas = m.publicar("2026-08-05T09:05:00")
+        self.assertEqual(("2026-08-05T09:00:00Z", "2026-08-03T09:00:00Z"),
+                         (entradas["vvv"]["ultimoCambio"], entradas["aaa"]["ultimoCambio"]))
+        # Años después (ya no redirige nada) sigue saliendo; con un `canales.json` anterior roto, también.
+        lejos = m.publicar("2030-01-01T00:00:00", b"{ roto")
+        self.assertNotIn("redirige", lejos["vvv"])
+        self.assertEqual("2026-08-05T09:00:00Z", lejos["vvv"]["ultimoCambio"])
+
+    def test_sin_historial_o_con_filas_raras_no_sale(self):
+        m = Mundo()
+        m.crear("vvv", "2026-06-01T00:00:00")
+        self.assertEqual([], m.cambiar("vvv", "www", "2026-07-01T10:00:00"))
+        for historial in (None, cambio_arroba.Altas(), altas(("vvv", "2026-06-01T00:00:00"))):
+            _, entradas = publicar_canales(m.archivos, None, AHORA, historial)
+            self.assertNotIn("ultimoCambio", entradas["www"])
+        self.assertIsNone(cambio_arroba.ultimo_cambio_sabido("www", None, m.altas()))
+        for raro in (5, "x", [], {}, [5], [{"id": 5}], [{"id": None}], None):
+            self.assertIsNone(cambio_arroba.ultimo_cambio_sabido("www", {"idAnteriores": raro}, m.altas()))
+        self.assertEqual(utc("2026-07-01T10:00:00"),
+                         cambio_arroba.ultimo_cambio_sabido("www", {"idAnteriores": [{"id": "vvv"}]}, m.altas()))
+        # El formato exacto: 20 caracteres, UTC, con Z.
+        entrada = m.publicar("2026-07-01T10:05:00")["www"]
+        self.assertRegex(entrada["ultimoCambio"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 
 
 class VersionMinima(unittest.TestCase):
@@ -892,7 +1135,10 @@ class CanalesJsonAnterior(unittest.TestCase):
             for e in entradas.values():
                 self.assertNotIn("arrobaDesde", e)
                 self.assertLessEqual(set(e), {"id", "uid", "estado", "verificado", "paquetes", "adultos",
-                                              "idAnteriores", "redirige"})
+                                              "idAnteriores", "redirige", "ultimoCambio"})
+            # `ultimoCambio` va también sin `idAnteriores` (si no cabe con ellos), y solo en quien ha cambiado.
+            self.assertEqual({"rance_c": "2026-11-01T00:00:00Z"},
+                             {cid: e["ultimoCambio"] for cid, e in entradas.items() if "ultimoCambio" in e})
             self.assertEqual(con_anteriores, "redirige" in entradas["rance_c"])
         self.assertEqual([{"id": "rance_c0", "hasta": "2026-11-01", "cambio": "2026-11-01T00:00:00Z"}],
                          {e["id"]: e for e in publicar.canales_para_main(
@@ -1089,21 +1335,44 @@ class Topes(unittest.TestCase):
         self.assertEqual(512 * 1024, permisos_mod.tope_de_lectura("otra/canales.json"))
 
     def test_cuantos_canales_caben_en_canales_json(self):
-        # El peor caso del comentario de `TOPE_CANALES_MAIN`: unos 555 bytes por canal y 7 500 canales caben.
+        # El peor caso del comentario de `TOPE_CANALES_MAIN`: unos 590 bytes por canal y 7 000 canales caben.
         peor = {"id": "a" * 20, "uid": "c-0123456789ab", "estado": "bloqueado", "verificado": False,
-                "paquetes": [f"{'o' * 38}{i}/{'r' * 100}" for i in range(3)], "adultos": False}
+                "paquetes": [f"{'o' * 38}{i}/{'r' * 100}" for i in range(3)], "adultos": False,
+                "ultimoCambio": "2026-11-29T12:00:00Z"}
         por_canal = len(publicar._json(peor)) + 1
-        self.assertLessEqual(por_canal, 560)
-        self.assertGreaterEqual(por_canal, 540)
+        self.assertLessEqual(por_canal, 597)
+        self.assertGreaterEqual(por_canal, 580)
+        self.assertEqual(38, por_canal - len(publicar._json({k: v for k, v in peor.items() if k != "ultimoCambio"})) - 1)
 
         def pesa(cuantos):
             lista = [dict(peor, id=f"{i:020}") for i in range(cuantos)]
             return len(publicar._json({"esquema": 1, "versionCatalogo": 2 ** 53, "canales": lista}))
-        self.assertLessEqual(pesa(7500), publicar.TOPE_CANALES_MAIN)
-        self.assertGreater(pesa(7700), publicar.TOPE_CANALES_MAIN)
-        # Con un uid de los de antes (un @ de 20) son 6 bytes más por canal: siguen cabiendo 7 400.
+        self.assertLessEqual(pesa(7000), publicar.TOPE_CANALES_MAIN)
+        self.assertGreater(pesa(7300), publicar.TOPE_CANALES_MAIN)
+        # Con un uid de los de antes (un @ de 20) son 6 bytes más por canal: siguen cabiendo 6 950.
         self.assertEqual(por_canal + 6, len(publicar._json(dict(peor, uid="u" * 20))) + 1)
-        self.assertLessEqual(7400 * (por_canal + 6) + 100, publicar.TOPE_CANALES_MAIN)
+        self.assertLessEqual(6950 * (por_canal + 6) + 100, publicar.TOPE_CANALES_MAIN)
+
+    def test_si_no_cabe_con_los_anteriores_sale_sin_ellos_pero_con_ultimo_cambio(self):
+        archivos = base_canales(rance_c=canal_bytes("rance_c", [{"id": "rance_c0"}], uid="rance_c0"))
+        historial = altas(("rance_c0", "2026-01-01T00:00:00"), ("rance_c", "2026-11-01T00:00:00"))
+        _, completas = publicar_canales(archivos, None, AHORA, historial)
+        self.assertIn("redirige", completas["rance_c"])
+        tope = publicar.TOPE_CANALES_MAIN
+        try:
+            # Un tope en el que cabe sin `idAnteriores`/`redirige` y no con ellos.
+            sin = publicar.canales_para_main(archivos, con_anteriores=False, altas=historial)
+            publicar.TOPE_CANALES_MAIN = len(publicar._json(
+                {"esquema": 1, "versionCatalogo": publicar.lector_app.VERSION_MAXIMA, "canales": sin}))
+            avisos = []
+            _, entradas = publicar_canales(archivos, None, AHORA, historial, avisos)
+        finally:
+            publicar.TOPE_CANALES_MAIN = tope
+        self.assertTrue(any("sin ellos" in a for a in avisos), avisos)
+        self.assertNotIn("idAnteriores", entradas["rance_c"])
+        self.assertNotIn("redirige", entradas["rance_c"])
+        self.assertEqual("2026-11-01T00:00:00Z", entradas["rance_c"]["ultimoCambio"])
+        self.assertEqual("rance_c0", entradas["rance_c"]["uid"])
 
 
 class TiposRaros(unittest.TestCase):
@@ -1243,6 +1512,8 @@ class Volumen(unittest.TestCase):
         self.assertEqual(["c0007_canal_largo", "b0007_canal_largo", "a0007_canal_largo"],
                          [r["id"] for r in entrada["redirige"]])
         self.assertEqual("2026-11-24T00:00:07Z", entrada["redirige"][0]["cambio"])
+        self.assertEqual("2026-11-24T00:00:07Z", entrada["ultimoCambio"])
+        self.assertEqual(self.CUANTOS, sum("ultimoCambio" in e for e in entradas.values()))
         self.assertEqual("a0008_canal_largo", entradas["d0008_canal_largo"]["uid"])
         # Otra pasada con lo ya escrito: los mismos canales.
         otra, _ = publicar_canales(self.archivos, datos, self.ahora, historial)
@@ -1383,6 +1654,68 @@ class HistorialDeGit(unittest.TestCase):
             self.assertTrue(usado(cabeza, raro), raro)
         self.assertTrue(usado("no-existe", "c-000000000001"))
         self.assertIsNone(permisos_mod.altas_de_canales("no-existe"))
+
+    def test_un_uid_citado_en_otro_campo_no_cuenta_como_usado(self):
+        citado, propio, borrado, movido = "c-00000000c17a", "c-0000000000aa", "c-0000000dead0", "c-00000000d0d0"
+        self.canal("ornizen", descripcion=f"Nuestro amigo es {citado}", nombre=citado, uid=propio,
+                   contacto={"web": f"https://ejemplo.test/{citado}"}, idAnteriores=[{"id": "x", "nota": citado}],
+                   uids=[citado], otro={"uid": citado})
+        self.escribir("canales/ornizen/miembros.json", json.dumps({"uid": citado}))
+        self.escribir("canales/ornizen/parches/canal.json", json.dumps({"uid": citado}))
+        self.escribir("otra/ornizen/canal.json", json.dumps({"uid": citado}))
+        self.commit("2026-06-01T00:00:00")
+        # Muchos commits que lo citan, lo quitan y lo vuelven a citar: sigue sin usarse, y no tarda.
+        for i in range(40):
+            self.canal("ornizen", descripcion=f"{citado} {i}" if i % 2 else "nada", uid=propio)
+            self.commit(f"2026-06-02T00:00:{i:02}")
+        # Uno que fue el `uid` de un canal borrado, y uno que fue el de un canal que luego «cambió» de uid a mano.
+        self.canal("efimero", uid=borrado)
+        self.canal("mudado", uid=movido)
+        self.commit("2026-06-03T00:00:00")
+        self.git("rm", "-r", "--quiet", "canales/efimero")
+        self.canal("mudado", uid="c-00000000d1d1", descripcion=f"antes era {movido}")
+        cabeza = self.commit("2026-06-04T00:00:00")
+        usado = permisos_mod.uid_usado_en
+        inicio = time.perf_counter()
+        self.assertFalse(usado(cabeza, citado))
+        self.assertLess(time.perf_counter() - inicio, 20)
+        for uid in (propio, borrado, movido, "c-00000000d1d1"):
+            self.assertTrue(usado(cabeza, uid), uid)
+        self.assertFalse(usado(cabeza, "c-000000000001"))
+        # Pasó de estar citado a ser el `uid` en el mismo archivo (el texto no aparece ni desaparece): usado.
+        self.canal("ornizen", descripcion="nada", uid=propio, nota=citado)
+        self.commit("2026-06-05T00:00:00")
+        self.canal("ornizen", descripcion="nada", uid=citado, nota=propio)
+        cabeza = self.commit("2026-06-06T00:00:00")
+        self.assertTrue(usado(cabeza, citado))
+        self.assertTrue(usado(cabeza, propio))
+
+    def test_ante_la_duda_cuenta_como_usado(self):
+        raro = "c-00000000bad0"
+        self.canal("ornizen")
+        self.commit("2026-06-01T00:00:00")
+        # Un `canal.json` que no se puede leer y lleva ese texto: no se sabe, así que usado.
+        self.escribir("canales/roto/canal.json", '{ "uid": "' + raro + '", roto')
+        self.commit("2026-06-02T00:00:00")
+        self.git("rm", "-r", "--quiet", "canales/roto")
+        self.escribir("canales/lista/canal.json", json.dumps([{"uid": "c-00000000bad1"}]))
+        cabeza = self.commit("2026-06-03T00:00:00")
+        self.assertTrue(permisos_mod.uid_usado_en(cabeza, raro))
+        self.assertTrue(permisos_mod.uid_usado_en(cabeza, "c-00000000bad1"))
+        # Demasiados candidatos: usado.
+        citado = "c-00000000c17a"
+        for i in range(4):
+            self.canal(f"canal{i}", descripcion=citado)
+        cabeza = self.commit("2026-06-04T00:00:00")
+        self.assertFalse(permisos_mod.uid_usado_en(cabeza, citado))
+        tope = permisos_mod.TOPE_CANDIDATOS_UID
+        try:
+            permisos_mod.TOPE_CANDIDATOS_UID = 0
+            self.assertTrue(permisos_mod.uid_usado_en(cabeza, citado))
+        finally:
+            permisos_mod.TOPE_CANDIDATOS_UID = tope
+        for raro in (None, 5, ["c-000000000001"], b"c-000000000001"):
+            self.assertTrue(permisos_mod.uid_usado_en(cabeza, raro))
 
     def test_un_clon_superficial_no_vale(self):
         self.canal("ornizen")

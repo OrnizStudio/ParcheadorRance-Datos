@@ -220,7 +220,16 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
         if viejo := version_equipo.motivo(programa, antes, cuerpo):
             return [viejo]
     # Cambio de @ (docs/canales.md §7.1): mueve la carpeta entera de un canal a otro @. Se juzga entero aquí.
-    if (movida := cambio_arroba.detectar(cambios)) is not None:
+    movida = cambio_arroba.detectar(cambios)
+    if movida is None and (mezcla := cambio_arroba.movida_a_medias(cambios)) is not None:
+        # Para todos, también para el Dueño: quitar un canal y crear otro en la misma propuesta es mover un canal por
+        # otro camino (sin la versión mínima, sin las 24 h, sin el `uid` de siempre…). O es un cambio de @ con su
+        # forma exacta, que pasa todas sus reglas, o no pasa.
+        return [f"La propuesta quita el canal @{mezcla[0]} y crea @{mezcla[1]}: eso es cambiar el @ de un canal, y un "
+                "cambio de @ va solo, mueve la carpeta entera (todo lo de `canales/<viejo>/` a `canales/<nuevo>/`, sin "
+                "tocar nada más) y cumple sus reglas (hazlo desde el parcheador). Borrar un canal y crear otro "
+                "distinto van en propuestas aparte."]
+    if movida is not None:
         # Para todos, también para el Dueño: hasta que la versión mínima del parcheador conozca los `uid`.
         if (cerrado := cambio_arroba.motivo_de_version(leer(particion.RUTA_PARCHEADOR, "antes"))):
             return [cerrado]
@@ -318,7 +327,7 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
                                  None if c.estado == "D" else leer(c.ruta, "despues")) for c in de_canales],
             {k: int(v) for k, v in permisos.por_canal.items()}, permisos.cuenta_id, permisos.es_dueno, leer,
             ids_duenos, cuenta_de, rol_externo, veto_general, nombre_parecido, _paquetes_de(main_sueltos))
-        motivos += _uids_repetidos(de_canales, main_sueltos, leer)
+        motivos += _uids_mal(de_canales, main_sueltos, leer, uid_usado)
     # La lista negra general y los nombres reservados: solo los cambia el Dueño, y con reglas que valen también para él.
     motivos += listas.comprobar_normas([(c.ruta, c.estado) for c in cambios], leer, frozenset(ids_duenos),
                                        frozenset(c for c, (_, verificado, _) in info.items() if verificado))
@@ -650,9 +659,14 @@ def _dejados(main_sueltos: dict, altas, ahora) -> dict:
     return cambio_arroba.bloqueados_por_cambio(main_sueltos, altas(), ahora)
 
 
-def _uids_repetidos(de_canales, main_sueltos: dict, leer) -> list:
-    """Para todos, también para el Dueño: tras la propuesta, ningún canal tiene el `uid` de otro. `de_canales` son los
-    cambios de `canales/`; solo se miran los `canal.json` que la propuesta añade o cambia."""
+def _uids_mal(de_canales, main_sueltos: dict, leer, uid_usado=None) -> list:
+    """Las reglas del `uid` que valen para todos, también para el Dueño, en cualquier propuesta que añada o cambie un
+    `canal.json` (un cambio de @ con su forma se juzga aparte, en `cambio_arroba`):
+
+    - el `uid` de un canal que existe no cambia (escribir el que ya tenía, su @ en uno de antes de los uid, sí vale);
+    - un canal nuevo lleva un `uid` nuevo (`c-…`) que no es de otro canal ni lo ha sido nunca (`uid_usado`): así no se
+      mueve un canal en dos pasos (borrarlo y crearlo en otro @ con su `uid`);
+    - tras la propuesta, ningún canal tiene el `uid` de otro."""
     tocados = {}
     for c in de_canales:
         partes = c.ruta.split("/")
@@ -660,12 +674,26 @@ def _uids_repetidos(de_canales, main_sueltos: dict, leer) -> list:
             tocados[partes[1]] = c
     if not any(c.estado != "D" for c in tocados.values()):
         return []
-    uids = {arroba: uid for arroba, uid in canales.uids_de(main_sueltos).items() if arroba not in tocados}
+    de_main = canales.uids_de(main_sueltos)
+    uids = {arroba: uid for arroba, uid in de_main.items() if arroba not in tocados}
     motivos = []
     for arroba, c in sorted(tocados.items()):
         if c.estado == "D":
             continue
-        uid = canales.uid_de(arroba, _objeto_json(leer(c.ruta, "despues")))
+        despues = _objeto_json(leer(c.ruta, "despues"))
+        uid = canales.uid_de(arroba, despues)
+        antes = leer(c.ruta, "antes")
+        if antes is not None or arroba in de_main:
+            anterior = canales.uid_de(arroba, _objeto_json(antes)) if antes is not None else de_main[arroba]
+            if uid != anterior:
+                motivos.append(f"`{c.ruta}` › `uid`: tiene que seguir siendo `{anterior}`. El `uid` de un canal no "
+                               "cambia nunca: no lo cambia nadie, tampoco el Dueño del programa.")
+                uid = anterior
+        elif (problema := solicitudes.error_de_uid_nuevo(despues.get("uid") if isinstance(despues, dict) else None,
+                                                         de_main, uid_usado)):
+            motivos.append(f"`{c.ruta}` › `uid`: {problema}")
+            uids[arroba] = uid
+            continue
         otro = next((a for a, u in uids.items() if u == uid), None)
         if otro is not None:
             motivos.append(f"`{c.ruta}` › `uid`: `{uid}` ya es el `uid` de @{otro}. Cada canal tiene el suyo, que no se "
@@ -1912,20 +1940,71 @@ def altas_de_canales(revision: str):
     return cambio_arroba.Altas(sucesos)
 
 
+# Commits y archivos del historial que se abren, como mucho, para ver si un `uid` ya se usó. Solo se abren los que
+# cambian una línea con ese texto (`git log -G`): en un historial normal son uno o dos. Con más que esto, cuenta como usado.
+TOPE_CANDIDATOS_UID = 500
+
+
 def uid_usado_en(revision: str, uid: str) -> bool:
-    """¿Ha estado ese `uid` alguna vez en un `canal.json` del historial de `revision`? (También el de un canal que ya
-    no existe: un `uid` no se reutiliza.) Se busca el texto exacto en lo que cada commit añade o quita (`git log -S`).
-    Si git falla o la copia no tiene el historial entero, cuenta como usado: mejor pedir otro que repetir uno."""
-    if not canales.UID_NUEVO.match(uid):
+    """¿Ha sido ese `uid` alguna vez el `uid` de un `canal.json` del historial de `revision`? (También el de un canal
+    que ya no existe: un `uid` no se reutiliza.)
+
+    Cuenta el campo `uid` del `canal.json` leído, no el texto: un `uid` citado en la descripción de otro canal no lo
+    gasta. Para no abrir todo el historial, `git log -G` da los commits con ese texto en alguna línea que cambia de algún
+    `canal.json` (los únicos donde el campo puede aparecer o desaparecer), y solo de esos se leen el archivo y el de
+    sus padres, de una vez (`git cat-file --batch`). Si git falla, la copia no tiene el historial entero, hay
+    demasiados candidatos o uno de esos `canal.json` no se puede leer, cuenta como usado: mejor pedir otro que repetir
+    uno."""
+    if not isinstance(uid, str) or not canales.UID_NUEVO.match(uid):
         return True
     try:
         if git("rev-parse", "--is-shallow-repository").stdout.decode().strip() != "false":
             return True
-        salida = git("log", "-1", "-m", "--no-patch", "--format=%H", "-S", uid, revision, "--",
-                     ":(glob)canales/*/canal.json").stdout.decode().strip()
+        salida = git("log", "-m", "--no-renames", "--name-only", "-z", "--format=%x01%H", "-G", uid, revision, "--",
+                     ":(glob)canales/*/canal.json").stdout.decode("utf-8", "replace")
+        objetos = []
+        for commit in salida.split("\x01")[1:]:
+            sha, *rutas = commit.replace("\n", "\x00").split("\x00")
+            if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+                return True
+            for ruta in dict.fromkeys(r for r in rutas if r):
+                partes = ruta.split("/")
+                if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json" \
+                        or not canales.RUTA_SEGURA.match(ruta):
+                    return True
+                # El archivo en ese commit y en sus padres (hasta 8: más es rarísimo, y entonces cuenta como usado).
+                objetos += [f"{sha}:{ruta}"] + [f"{sha}^{n}:{ruta}" for n in range(1, 9)]
+                if git("rev-parse", "--verify", "--quiet", f"{sha}^9", comprobar_salida=False).returncode == 0:
+                    return True
+            if len(objetos) > TOPE_CANDIDATOS_UID * 9:
+                return True
+        if not objetos:
+            return False
+        lote = subprocess.run(["git", "cat-file", "--batch"], input=("\n".join(objetos) + "\n").encode(),
+                              capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         return True
-    return bool(salida)
+    i, texto = 0, uid.encode()
+    while i < len(lote):
+        fin = lote.find(b"\n", i)
+        if fin < 0:
+            return True
+        cabecera = lote[i:fin].split(b" ")
+        i = fin + 1
+        if cabecera[-1] in (b"missing", b"ambiguous"):
+            continue  # no existe en ese commit (o ese padre no existe)
+        if len(cabecera) != 3 or not cabecera[2].isdigit():
+            return True
+        datos = lote[i:i + int(cabecera[2])]
+        i += int(cabecera[2]) + 1
+        if cabecera[1] != b"blob":
+            return True
+        if texto not in datos:
+            continue
+        objeto = _objeto_json(datos)
+        if not isinstance(objeto, dict) or objeto.get("uid") == uid:
+            return True
+    return False
 
 
 def traer(numero: int, cabeza: str) -> str:
