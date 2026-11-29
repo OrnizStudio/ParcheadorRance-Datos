@@ -247,8 +247,10 @@ class CanalesEnMain(unittest.TestCase):
         version = json.loads(cambios["catalogo/catalogo.json"])["versionCatalogo"]
         canales = json.loads(cambios[publicar.RUTA_CANALES_MAIN])
         self.assertEqual(version, canales["versionCatalogo"])
-        self.assertEqual({"id": "rance_es", "estado": "activo", "verificado": False, "paquetes": ["rance-es/parches"],
-                          "adultos": True}, next(c for c in canales["canales"] if c["id"] == "rance_es"))
+        # Un canal de antes de los uid: su `uid` es su @.
+        self.assertEqual({"id": "rance_es", "uid": "rance_es", "estado": "activo", "verificado": False,
+                          "paquetes": ["rance-es/parches"], "adultos": True},
+                         next(c for c in canales["canales"] if c["id"] == "rance_es"))
         self.assertEqual(sorted(c["id"] for c in canales["canales"]), [c["id"] for c in canales["canales"]])
         # Otra vez con lo escrito: nada que hacer.
         self.assertIsNone(publicar.regenerados(archivos, cambios["catalogo/catalogo.json"],

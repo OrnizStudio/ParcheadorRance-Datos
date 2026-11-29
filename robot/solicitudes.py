@@ -22,6 +22,11 @@ la envía no puede hacer ese cambio directamente, no la fusiona: le pone la etiq
   La pone un Administrador o un Propietario del canal y se fusiona directamente; el Dueño la resuelve después con su
   propia propuesta (crea la etiqueta en `normas/etiquetas.json` y pone `estado`, `respuesta` y `resuelta`).
 
+Las solicitudes de archivo (verificación y etiqueta) y el `alta` de un juego o una edición dicen de qué canal son
+con su @ (`canal`) y con su `uid` (`uid`), y lo que cuenta es el `uid`: si un canal cambia de @ y otro toma el que
+dejó, las solicitudes del primero siguen siendo suyas y el segundo no hereda ninguna. Una de antes de los uid no lo
+lleva: es del canal cuyo uid es ese @ (`uid_de_solicitud`). El `uid` solo se puede omitir si es igual que el @.
+
 Una solicitud va sola: si la propuesta toca algo más, se rechaza («Una solicitud va sola»). El rechazo de una
 solicitud que espera lo hace la app (comentario con `<!-- rechazo -->` y cerrar): el robot no lo lee.
 
@@ -71,8 +76,8 @@ TOPE_ARCHIVOS_ETIQUETA = 2000  # archivos de `solicitudes/etiquetas/` en `main` 
 LARGO_MOTIVO = 300
 LARGO_NOMBRE_ETIQUETA = 24
 DIAS_SIN_MALWARE = 90
-CAMPOS_VERIFICACION = ("esquema", "canal", "motivo", "pedidaPor", "fecha", "estado", "respuesta", "resuelta")
-CAMPOS_ETIQUETA = ("esquema", "canal", "nombre", "paraQue", "pedidaPor", "fecha", "estado", "respuesta", "resuelta")
+CAMPOS_VERIFICACION = ("esquema", "canal", "uid", "motivo", "pedidaPor", "fecha", "estado", "respuesta", "resuelta")
+CAMPOS_ETIQUETA = ("esquema", "canal", "uid", "nombre", "paraQue", "pedidaPor", "fecha", "estado", "respuesta", "resuelta")
 TOPE_ARCHIVO = 16 * 1024
 # Juego nuevo, edición nueva o ficha central (D3b): los textos centrales que escribe la solicitud, como los limita la
 # app (`DialogoSolicitarJuegoViewModel.MaxNombre`), y cuántas ediciones nuevas lleva una sola (la app manda una).
@@ -124,9 +129,12 @@ MARCA_HISTORIAL = "Historial-central: "
 
 
 def linea_historial(sol, cuenta: str, cuenta_id: int, propuesta: int) -> str:
-    """La línea que el robot deja como mensaje del commit de `main` (una sola línea, ASCII)."""
+    """La línea que el robot deja como mensaje del commit de `main` (una sola línea, ASCII). Con el `uid` del canal
+    (`sol.uid`), si se sabe: el @ es el que tenía entonces y puede acabar siendo de otro canal."""
     datos = {"v": 1, "canal": sol.canal, "cuenta": cuenta, "cuentaId": int(cuenta_id), "tipo": sol.tipo,
              "juego": sol.clave, "directa": bool(sol.directa), "propuesta": int(propuesta)}
+    if canales.uid_valido(sol.uid):
+        datos["uid"] = sol.uid
     return MARCA_HISTORIAL + json.dumps(datos, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
@@ -136,6 +144,7 @@ class Solicitud:
     canal: str
     clave: str = ""        # el juego (juego, edición, ficha central) o el nombre del archivo (etiqueta)
     directa: bool = False  # de juego, edición o ficha central de un canal verificado: se fusiona sin aprobación
+    uid: str = ""          # el `uid` del canal en `main` (juego, edición, ficha central), para el Historial global
 
     @property
     def etiqueta(self) -> str:
@@ -146,6 +155,26 @@ class Solicitud:
         """Las de propuesta esperan la etiqueta `aprobada` (salvo las de un canal verificado); las de archivo se
         fusionan y las resuelve el Dueño luego."""
         return self.tipo == "canal" or (self.tipo in DE_PROGRAMA and not self.directa)
+
+
+def uid_de_solicitud(objeto):
+    """El uid del canal de una solicitud de archivo (o de un `alta`): su `uid` si lo lleva; si no (las de antes de los
+    uid), su `canal`, que entonces era lo mismo. None si no dice ninguno de los dos."""
+    if not isinstance(objeto, dict):
+        return None
+    for clave in ("uid", "canal"):
+        if isinstance(objeto.get(clave), str):
+            return objeto[clave]
+    return None
+
+
+def error_de_uid(objeto, canal: str, uid, donde: str):
+    """Por qué el `uid` de una solicitud de `canal` no vale, o None. `uid` es el del canal en `main` (None si no se
+    sabe: no se mira). Solo se puede omitir si es igual que el @."""
+    if uid is None or (objeto.get("uid", canal) if isinstance(objeto, dict) else None) == uid:
+        return None
+    return (f"{donde} › `uid`: tiene que ser `{uid}`, el `uid` de @{canal} (lo pone el parcheador: así la solicitud "
+            "sigue siendo de tu canal aunque cambie de @).")
 
 
 def nombre_de_archivo(nombre) -> str:
@@ -317,13 +346,17 @@ def version_de_normas(datos) -> int:
 
 
 def comprobar_canal_nuevo(sol: Solicitud, leer, autor_id, cuenta_de, creada_el, hoy: datetime.date,
-                          version_normas: int, parecido, abiertas, paquetes_de_otros=None) -> list:
+                          version_normas: int, parecido, abiertas, paquetes_de_otros=None, uids=None,
+                          uid_usado=None) -> list:
     """Motivos de rechazo de una solicitud de canal nuevo.
 
     `leer(ruta, lado)` da los bytes; `cuenta_de(id)` el nombre actual de la cuenta; `creada_el(id)` la fecha en que se
     creó (None si no se sabe); `parecido(texto)` por qué un @ o un nombre se confunde con otro canal o uno reservado;
     `abiertas()` cuántas solicitudes de canal nuevo tiene abiertas esta cuenta (sin contar esta);
-    `paquetes_de_otros` = {repositorio en minúsculas: @} de los canales de `main`.
+    `paquetes_de_otros` = {repositorio en minúsculas: @} de los canales de `main`. `uids` = {@: uid} de los canales
+    de `main` y `uid_usado(uid)` si ese `uid` ha estado alguna vez en un `canal.json` de `main` (también de un canal
+    que ya no existe): el `uid` de un canal nuevo es obligatorio, con forma `c-` + 12 hexadecimales, y no se repite ni
+    se reutiliza.
     """
     c = sol.canal
     ruta_canal, ruta_miembros = f"canales/{c}/canal.json", f"canales/{c}/miembros.json"
@@ -363,6 +396,8 @@ def comprobar_canal_nuevo(sol: Solicitud, leer, autor_id, cuenta_de, creada_el, 
             motivos.append(f"`{ruta_canal}`: la verificación la pone el Dueño del programa; un canal nuevo no la lleva.")
         if canal.get("idAnteriores"):
             motivos.append(f"`{ruta_canal}`: un canal nuevo no tiene @ anteriores.")
+        if (problema := error_de_uid_nuevo(canal.get("uid"), uids or {}, uid_usado)):
+            motivos.append(f"`{ruta_canal}` › `uid`: {problema}")
         if not _hoy_vale(canal.get("creado"), hoy):
             motivos.append(f"`{ruta_canal}` › `creado`: tiene que ser la fecha de hoy ({hoy.isoformat()}, UTC).")
         if canal.get("normasAceptadas") != version_normas or version_normas < 0:
@@ -380,8 +415,23 @@ def comprobar_canal_nuevo(sol: Solicitud, leer, autor_id, cuenta_de, creada_el, 
     return motivos
 
 
+def error_de_uid_nuevo(uid, uids: dict, uid_usado=None):
+    """Por qué `uid` no vale como el de un canal nuevo, o None. `uids` = {@: uid} de los canales de `main`."""
+    if uid is None:
+        return ("un canal nuevo lleva su `uid` (`c-` y 12 hexadecimales en minúscula). Lo pone el parcheador: "
+                "actualízalo y vuelve a pedir el canal.")
+    if not isinstance(uid, str) or not canales.UID_NUEVO.match(uid):
+        return "tiene que ser `c-` y 12 hexadecimales en minúscula (`c-0123456789ab`). Lo pone el parcheador."
+    if uid in uids or uid in uids.values():
+        return f"`{uid}` ya es de otro canal. Vuelve a pedir el canal desde el parcheador (pondrá otro)."
+    if uid_usado is not None and uid_usado(uid):
+        return (f"`{uid}` ya fue de un canal que existió: un `uid` no se reutiliza. Vuelve a pedir el canal desde el "
+                "parcheador (pondrá otro).")
+    return None
+
+
 def comprobar_verificacion(sol: Solicitud, leer, autor_id, rol_en_canal: int, hoy: datetime.date,
-                           archivos_main: dict, huella_vetada=lambda huella: False) -> list:
+                           archivos_main: dict, huella_vetada=lambda huella: False, uid=None) -> list:
     """Motivos de rechazo de una solicitud de verificación (`solicitudes/verificacion/<c>.json`) que envía el
     Propietario del canal. Requisitos (CmsAjustesCanalVerificacion): una versión pública, 2 miembros activos, un
     enlace de contacto y ninguna versión retirada por malware en los últimos 90 días. El motivo de una retirada es texto
@@ -408,6 +458,8 @@ def comprobar_verificacion(sol: Solicitud, leer, autor_id, rol_en_canal: int, ho
         return [f"`{ruta}`: solo valen {', '.join(f'`{k}`' for k in CAMPOS_VERIFICACION)}."]
     if objeto.get("esquema") != 1 or objeto.get("canal") != c:
         motivos.append(f"`{ruta}`: tiene que llevar `\"esquema\": 1` y `\"canal\": \"{c}\"`.")
+    if (problema := error_de_uid(objeto, c, uid, f"`{ruta}`")):
+        motivos.append(problema)
     if (problema := canales.error_de_texto(objeto.get("motivo"), LARGO_MOTIVO, 1, 3)):
         motivos.append(f"`{ruta}` › `motivo`: {problema}.")
     if objeto.get("pedidaPor") != autor_id:
@@ -444,7 +496,7 @@ def _compacta(clave) -> str:
 
 
 def comprobar_etiqueta(sol: Solicitud, leer, autor_id, rol_en_canal: int, hoy: datetime.date, archivos_main: dict,
-                       etiquetas_main, parecido_reservado=None) -> list:
+                       etiquetas_main, parecido_reservado=None, uid=None) -> list:
     """Motivos de rechazo de una solicitud de etiqueta global (`solicitudes/etiquetas/<n>.json`) que envía un
     Administrador o un Propietario del canal. `archivos_main` son {ruta: bytes} de `solicitudes/etiquetas/` en `main`
     (para el tope de 10 pendientes por canal) y `etiquetas_main` los bytes de `normas/etiquetas.json` de `main` (o
@@ -478,6 +530,8 @@ def comprobar_etiqueta(sol: Solicitud, leer, autor_id, rol_en_canal: int, hoy: d
         motivos.append(f"@{c} no está activo.")
     if objeto.get("esquema") != 1:
         motivos.append(f"`{ruta}`: tiene que llevar `\"esquema\": 1`.")
+    if (problema := error_de_uid(objeto, c, uid, f"`{ruta}`")):
+        motivos.append(problema)
     nombre = objeto.get("nombre")
     if (problema := canales.error_de_texto(nombre, LARGO_NOMBRE_ETIQUETA, 1, 0)):
         motivos.append(f"`{ruta}` › `nombre`: {problema}.")
@@ -523,7 +577,8 @@ def comprobar_etiqueta(sol: Solicitud, leer, autor_id, rol_en_canal: int, hoy: d
                 break
         for datos in archivos_main.values():
             otra = _leer_suelto(lambda _r: datos, "")
-            if isinstance(otra, dict) and otra.get("canal") == c and "estado" not in otra:
+            if isinstance(otra, dict) and uid_de_solicitud(otra) == (uid if uid is not None else c) \
+                    and "estado" not in otra:
                 pendientes += 1
         if pendientes >= TOPE_ABIERTAS:
             motivos.append(f"@{c} ya tiene {TOPE_ABIERTAS} solicitudes de etiqueta pendientes: espera a que se "

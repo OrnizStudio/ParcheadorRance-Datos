@@ -2,42 +2,72 @@
 
 Lo hace el Propietario del canal (o el Dueño del programa), como mucho una vez cada 30 días. La propuesta mueve la
 carpeta entera: borra todo `canales/<viejo>/` y añade lo mismo en `canales/<nuevo>/`, byte a byte, salvo
-`canal.json`, donde solo cambian `id` (el nuevo) e `idAnteriores` (con una fila más al final:
-`{ "id": viejo, "desde": …, "hasta": hoy }`; `desde` es opcional y `hasta` es exactamente el día, en UTC, en que el
-robot lo juzga). El Dueño del programa no tiene el límite de 30 días. Lo que se mueve se compara por el SHA de su blob
-(igual byte a byte, sin tope de tamaño), y no puede quedar nada en `canales/<viejo>/`, ni siquiera un archivo suelto.
+`canal.json`, donde solo cambian `id` (el nuevo), `idAnteriores` (con una fila más al final, la del @ viejo:
+`{ "id": viejo }`) y `uid`, que tiene que ir escrito y ser el de siempre. El Dueño del programa no tiene el límite de
+30 días. Lo que se mueve se compara por el SHA de su blob (igual byte a byte, sin tope de tamaño), y no puede quedar
+nada en `canales/<viejo>/`, ni siquiera un archivo suelto.
 
-El @ viejo queda **bloqueado 24 horas** para todos, contadas desde el cambio (no desde la propuesta): la hora la apunta
-el robot en `catalogo/canales.json` (`redirige[].cambio`) al publicar lo fusionado. Pasadas las 24 h queda libre para
-cualquiera, también para el propio canal (que, si no es el Dueño, tiene además su límite de 30 días), y se juzga como
-un @ nuevo cualquiera. Mientras tanto, y hasta 90 días si nadie lo toma, la app lo redirige al nuevo; si otro canal lo
-toma, gana el canal y la redirección se quita.
+**La identidad de un canal es su `uid`, no su @** (`canales.uid_de`): fijo desde que se crea y único en todo el
+catálogo. Un canal de antes de los uid no lo lleva escrito y su uid es su @; al cambiar de @ lo escribe (`uid` = el @
+viejo) y ya no cambia. Así, el canal que toma un @ dejado es otro canal (otro uid) y no hereda nada del anterior, pase
+el @ por las manos que pase.
 
-Cada entrada de `catalogo/canales.json` lleva además `arrobaDesde` (`aaaa-mm-ddThh:mm:ssZ`): desde cuándo el canal
-tiene su @ actual. La app lo compara con la fecha en que apuntó un @ para saber si el canal que hoy lo tiene es otro.
+**Cuándo fue cada cambio lo dice git, no la propuesta**: es el momento en que `canales/<nuevo>/canal.json` se añadió
+a `main` (`Altas`, del historial de `main`). La propuesta no escribe fechas: si la fila nueva trae `hasta` (o `desde`),
+no se mira, y por eso ninguna propuesta falla por cruzar la medianoche. Tampoco depende de `catalogo/canales.json`:
+si el anterior no se puede leer, no se pierde ni se reinicia nada.
+
+El @ viejo queda **bloqueado 24 horas** para todos, contadas desde la fusión del cambio. Pasadas las 24 h queda libre
+para cualquiera, también para el propio canal (que, si no es el Dueño, tiene además su límite de 30 días), y se juzga
+como un @ nuevo cualquiera. Mientras tanto, y hasta 90 días si nadie lo toma, `catalogo/canales.json` lo publica en
+`redirige` (`{ id, hasta, cambio }`, con el día y el instante de la fusión) para que la app muestre o busque el canal
+por su @ viejo; si otro canal lo toma, gana el canal y la redirección se quita.
 
 El @ nuevo pasa lo mismo que el de un canal nuevo: que valga como @, que no sea del programa, que no exista ni esté
 bloqueado, y que no se confunda con otro canal o un nombre reservado (sin contarse a sí mismo: su nombre no cambia).
+
+Mientras `launcher.versionMinima` de `programa/parcheador.json` de `main` sea anterior a `VERSION_CON_UID` (o falte, o
+no se pueda leer), el robot no acepta ningún cambio de @, tampoco del Dueño: una app anterior identifica los canales
+por su @ y confundiría al canal que tomara un @ dejado con el que lo dejó.
 """
 
 from __future__ import annotations
 
+import bisect
 import datetime
 import json
 
 import canales
+import version_equipo
 
 DIAS_ENTRE_CAMBIOS = 30
 DIAS_REDIRECCION = 90
 HORAS_BLOQUEO = 24
-# Sin la hora del cambio apuntada, el @ viejo queda bloqueado hasta las 00:00 (UTC) de `hasta` + estos días.
-DIAS_RESERVA = 3
 # Las filas de `idAnteriores` que se aceptan (a un cambio cada 30 días, son más de 80 años).
 TOPE_ANTERIORES = 1000
+# A un cambio cada 30 días, en 90 días caben como mucho 4 @ que aún redirigen.
+MAX_REDIRIGE = 4
 PROPIETARIO = 4
+# La primera versión del parcheador que identifica los canales por su `uid`. Hasta que sea la mínima para todos
+# (`launcher.versionMinima`), no hay cambios de @.
+VERSION_CON_UID = "0.4.4"
 
 # Lo que puede haber en la carpeta de un canal fuera de `parches/` (y el logo, que dice su `canal.json`).
 FIJOS = ("canal.json", "miembros.json", "ficha.json", "lista-negra.json")
+
+
+def motivo_de_version(texto_parcheador):
+    """Por qué aún no se aceptan cambios de @ (la versión mínima del parcheador de `main` no llega a
+    `VERSION_CON_UID`, o no se sabe cuál es), o None si ya se aceptan. `texto_parcheador` es `programa/parcheador.json`
+    de `main` (texto o bytes; None si no existe)."""
+    minima = version_equipo.minima_del_programa(texto_parcheador)
+    if minima is not None and version_equipo.comparar(version_equipo.leer_version(minima),
+                                                      version_equipo.leer_version(VERSION_CON_UID)) >= 0:
+        return None
+    cual = f"ahora es la v{minima.lstrip('vV')}" if minima is not None else "ahora no hay ninguna, o no se puede leer"
+    return (f"El cambio de @ todavía no está abierto: se abrirá cuando la versión mínima del parcheador "
+            f"(`launcher.versionMinima` de `{version_equipo.RUTA_PARCHEADOR}`) sea la v{VERSION_CON_UID} o posterior "
+            f"({cual}). Las versiones anteriores confundirían un canal con otro que tomara su @.")
 
 
 def detectar(cambios):
@@ -59,116 +89,70 @@ def detectar(cambios):
     return None
 
 
-def _fecha(valor):
-    if not isinstance(valor, str) or len(valor) != 10:
-        return None
-    try:
-        return datetime.date.fromisoformat(valor)
-    except ValueError:
-        return None
+class Altas:
+    """Cuándo se ha añadido a `main` cada `canales/<@>/canal.json`: al crear un canal o al llegar uno a ese @.
+
+    Sale del historial de `main` (`permisos.altas_de_canales`). Se construye con los sucesos `(@, instante)` en el
+    orden de `main`, del más antiguo al más nuevo. Lo que manda es ese orden, no la hora (dos fusiones pueden caer en
+    el mismo segundo, y la hora de un commit subido a mano puede ir hacia atrás)."""
+
+    def __init__(self, sucesos=()):
+        self._por_arroba = {}
+        for orden, (arroba, instante) in enumerate(sucesos):
+            ordenes, instantes = self._por_arroba.setdefault(arroba, ([], []))
+            ordenes.append(orden)
+            instantes.append(instante)
+
+    def ultima(self, arroba: str, antes_de: int | None = None):
+        """(orden, instante) de la última vez que se añadió `canales/<arroba>/canal.json` (con `antes_de`, la última
+        anterior a ese orden), o None."""
+        ordenes, instantes = self._por_arroba.get(arroba, ((), ()))
+        i = len(ordenes) if antes_de is None else bisect.bisect_left(ordenes, antes_de)
+        return (ordenes[i - 1], instantes[i - 1]) if i > 0 else None
 
 
-def ultimo_cambio(canal_json) -> datetime.date | None:
-    """El último `hasta` de `idAnteriores` (el día del último cambio de @), o None."""
-    filas = canal_json.get("idAnteriores") if isinstance(canal_json, dict) else None
-    fechas = [f for f in (_fecha(a.get("hasta")) for a in filas if isinstance(a, dict))
-              if f is not None] if isinstance(filas, list) else []
-    return max(fechas, default=None)
-
-
-def _texto_fecha(valor):
-    """El texto de una fecha `aaaa-mm-dd` válida, o None (un número, una lista, un objeto o null no valen)."""
-    return valor if _fecha(valor) is not None else None
-
-
-def filas_validas(canal_json) -> list:
-    """[(@, hasta, fecha)] de las filas de `idAnteriores` con un `id` que vale como @ y un `hasta` que es una fecha, en su
-    orden (del más antiguo al más reciente). Lo demás (otro tipo, sin fecha) no cuenta."""
+def anteriores(canal_json) -> list:
+    """Los @ de `idAnteriores` que valen como @, en su orden (del más antiguo al más reciente). Lo demás (otro tipo,
+    un `id` raro) no cuenta y no tumba nada."""
     filas = canal_json.get("idAnteriores") if isinstance(canal_json, dict) else None
     resultado = []
     for fila in filas[:TOPE_ANTERIORES * 2] if isinstance(filas, list) else []:
         arroba = fila.get("id") if isinstance(fila, dict) else None
-        hasta = _texto_fecha(fila.get("hasta")) if isinstance(fila, dict) else None
-        if isinstance(arroba, str) and canales.ID_CANAL.match(arroba) and hasta is not None:
-            resultado.append((arroba, hasta, _fecha(hasta)))
+        if isinstance(arroba, str) and canales.ID_CANAL.match(arroba):
+            resultado.append(arroba)
     return resultado
 
 
-def nombres_del_canal(cid: str, canal_json) -> list:
-    """El @ actual y los de `idAnteriores` (del más reciente al más antiguo), sin repetir: con cualquiera de ellos pudo
-    apuntar el robot la hora de un cambio en `catalogo/canales.json`."""
-    return list(dict.fromkeys([cid, *(a for a, _, _ in reversed(filas_validas(canal_json)))]))
+def cambios_del_canal(cid: str, canal_json, altas: Altas | None, ahora: datetime.datetime):
+    """Los cambios de @ del canal, del más reciente al más antiguo: (@ que dejó, orden, instante, ¿se sabe?).
+
+    El canal pasó por `idAnteriores[0]` → … → `idAnteriores[-1]` → `cid`. Dejó cada @ cuando llegó al siguiente, y eso
+    es la última vez que la carpeta del siguiente se añadió a `main` antes del cambio posterior (mientras el canal
+    tuvo ese @ nadie más pudo añadirla). Si el historial no lo dice (no debería pasar: sin `altas`, o una fila
+    escrita a mano), se cuenta como muy tarde: el instante del cambio posterior o, si es el último, `ahora`. Así un @
+    dejado se bloquea de más, nunca de menos."""
+    siguiente, tope, instante = cid, None, ahora
+    for arroba in reversed(anteriores(canal_json)):
+        alta = altas.ultima(siguiente, tope) if altas is not None else None
+        if alta is not None:
+            tope, instante = alta
+        yield arroba, tope, instante, alta is not None
+        siguiente = arroba
 
 
-def hora_previa(horas: dict, nombres, arroba: str, hasta: str):
-    """La hora apuntada del cambio de `arroba` con ese `hasta`, buscada con cualquiera de los @ que ha tenido el canal
-    (`nombres`): al volver a cambiar de @, la entrada del `canales.json` anterior está con el @ de entonces."""
-    for nombre in nombres:
-        if (hora := horas.get((nombre, arroba, hasta))) is not None:
-            return hora
+def ultimo_cambio(cid: str, canal_json, altas: Altas | None, ahora: datetime.datetime):
+    """El instante del último cambio de @ del canal (el de la fusión, según git), o None si nunca ha cambiado."""
+    for _, _, instante, _ in cambios_del_canal(cid, canal_json, altas, ahora):
+        return instante
     return None
-
-
-def instante_exacto(texto):
-    """Un instante en el formato exacto de `texto_hora` (20 caracteres, `aaaa-mm-ddThh:mm:ssZ`) → datetime en UTC, o
-    None. Es lo que lee la app en `arrobaDesde`."""
-    if not isinstance(texto, str) or len(texto) != 20:
-        return None
-    try:
-        valor = datetime.datetime.strptime(texto, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
-        return None
-    return valor if texto_hora(valor) == texto else None  # `strptime` deja pasar «z» o « 1» en lugar de «01»
-
-
-def hora_utc(texto):
-    """Un instante `aaaa-mm-ddThh:mm:ssZ` (o con `+00:00`) → datetime en UTC, o None."""
-    if not isinstance(texto, str) or not 20 <= len(texto) <= 32:
-        return None
-    try:
-        valor = datetime.datetime.fromisoformat(texto.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return valor.astimezone(datetime.timezone.utc) if valor.tzinfo is not None else None
 
 
 def texto_hora(valor: datetime.datetime) -> str:
     return valor.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def horas_de_cambio(canales_main) -> dict:
-    """{(canal, @ viejo, hasta): instante del cambio} de `redirige` en `catalogo/canales.json` de `main` (bytes o el
-    objeto ya leído). Lo ilegible no cuenta."""
-    objeto = canales_main
-    if isinstance(canales_main, (bytes, str)):
-        try:
-            objeto = json.loads(canales_main)
-        except (ValueError, RecursionError):
-            objeto = None
-    filas = objeto.get("canales") if isinstance(objeto, dict) else objeto
-    resultado = {}
-    for entrada in filas if isinstance(filas, list) else []:
-        if not isinstance(entrada, dict) or not isinstance(entrada.get("id"), str):
-            continue
-        for r in entrada.get("redirige") or [] if isinstance(entrada.get("redirige"), list) else []:
-            if isinstance(r, dict) and isinstance(r.get("id"), str) and _texto_fecha(r.get("hasta")) is not None \
-                    and (hora := hora_utc(r.get("cambio"))) is not None:
-                resultado[(entrada["id"], r["id"], r["hasta"])] = hora
-    return resultado
-
-
-def bloqueados_por_cambio(archivos_main: dict, canales_main, ahora: datetime.datetime) -> dict:
-    """{@: instante en que queda libre} de los @ que algún canal de `main` ha dejado hace menos de 24 horas.
-
-    La hora es la del cambio que apuntó el robot al publicarlo (buscada con cualquiera de los @ del canal, como en
-    `hora_previa`). Si aún no la ha apuntado (lo acaba de fusionar), se cuenta como bloqueado hasta las 00:00 (UTC) de
-    `hasta` + 3 días: la fusión es, como tarde, poco después del día `hasta`, y con ese margen seguro que han pasado las
-    24 h (la app hace lo mismo). Un @ que ahora es de un canal no sale (ya existe). Una fila con `id` o `hasta` de otro
-    tipo no cuenta (y no tumba nada)."""
-    horas = horas_de_cambio(canales_main)
-    vivos = {ruta.split("/")[1] for ruta in archivos_main
-             if ruta.startswith(canales.CARPETA_CANALES) and ruta.count("/") == 2 and ruta.endswith("/canal.json")}
-    resultado = {}
+def _canales_json(archivos_main: dict):
+    """(@, `canal.json` leído) de cada canal de `archivos_main`; los ilegibles no salen."""
     for ruta, datos in archivos_main.items():
         partes = ruta.split("/")
         if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json":
@@ -177,20 +161,64 @@ def bloqueados_por_cambio(archivos_main: dict, canales_main, ahora: datetime.dat
             canal = json.loads(datos)
         except (ValueError, RecursionError, TypeError):
             continue
-        nombres = nombres_del_canal(partes[1], canal)
-        # Sin fecha que valga no se sabe cuándo fue (validar_canal no deja escribirlo así): `filas_validas` la quita.
-        for arroba, texto, hasta in filas_validas(canal):
-            if arroba in vivos:
-                continue
-            hora = hora_previa(horas, nombres, arroba, texto)
-            if hora is not None:
-                libre = hora + datetime.timedelta(hours=HORAS_BLOQUEO)
-            else:
-                libre = datetime.datetime.combine(hasta + datetime.timedelta(days=DIAS_RESERVA), datetime.time(),
-                                                  datetime.timezone.utc)
-            if ahora < libre:
+        if isinstance(canal, dict):
+            yield partes[1], canal
+
+
+def _vivos(archivos_main: dict) -> set:
+    return {ruta.split("/")[1] for ruta in archivos_main
+            if ruta.startswith(canales.CARPETA_CANALES) and ruta.count("/") == 2 and ruta.endswith("/canal.json")}
+
+
+def bloqueados_por_cambio(archivos_main: dict, altas: Altas | None, ahora: datetime.datetime) -> dict:
+    """{@: instante en que queda libre} de los @ que algún canal de `main` ha dejado hace menos de 24 horas (según
+    git, `cambios_del_canal`). Un @ que ahora es de un canal no sale (ya existe)."""
+    vivos = _vivos(archivos_main)
+    margen = datetime.timedelta(hours=HORAS_BLOQUEO)
+    resultado = {}
+    for cid, canal in _canales_json(archivos_main):
+        for arroba, _, instante, _ in cambios_del_canal(cid, canal, altas, ahora):
+            libre = instante + margen
+            if ahora >= libre:
+                break  # los de antes son más antiguos todavía
+            if arroba not in vivos:
                 resultado[arroba] = max(libre, resultado.get(arroba, libre))
     return resultado
+
+
+def redirecciones(archivos_main: dict, altas: Altas | None, ahora: datetime.datetime | None = None) -> dict:
+    """{@ del canal: [{id, hasta, cambio}]} de los @ que cada canal ha dejado y aún llevan a él, del más reciente al
+    más antiguo (como mucho `MAX_REDIRIGE` por canal): `cambio` es el instante de la fusión y `hasta` su día (UTC).
+
+    No salen los @ que hoy son de un canal (gana el canal), ni los de un cambio cuya hora no dice el historial, ni,
+    con `ahora`, los de hace más de 90 días. Si dos canales han dejado el mismo @, solo redirige al último que lo
+    tuvo."""
+    vivos = _vivos(archivos_main)
+    plazo = datetime.timedelta(days=DIAS_REDIRECCION)
+    candidatos = {}  # @ dejado → (orden, canal, instante) del último que lo dejó
+    for cid, canal in _canales_json(archivos_main):
+        vistos = set()
+        for arroba, orden, instante, se_sabe in cambios_del_canal(cid, canal, altas, ahora or instante_minimo()):
+            if not se_sabe:
+                break
+            if ahora is not None and ahora - instante >= plazo:
+                break
+            if arroba in vistos or arroba in vivos or arroba == cid:
+                continue
+            vistos.add(arroba)
+            if len(vistos) > MAX_REDIRIGE:
+                break
+            if arroba not in candidatos or candidatos[arroba][0] < orden:
+                candidatos[arroba] = (orden, cid, instante)
+    resultado = {}
+    for arroba, (orden, cid, instante) in candidatos.items():
+        resultado.setdefault(cid, []).append((orden, {"id": arroba, "hasta": texto_hora(instante)[:10],
+                                                      "cambio": texto_hora(instante)}))
+    return {cid: [fila for _, fila in sorted(filas, key=lambda f: -f[0])] for cid, filas in resultado.items()}
+
+
+def instante_minimo() -> datetime.datetime:
+    return datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
 
 def _sin(objeto: dict, *claves) -> str:
@@ -198,15 +226,18 @@ def _sin(objeto: dict, *claves) -> str:
 
 
 def comprobar(viejo: str, nuevo: str, cambios, leer, despues_sueltos: dict, *, autor_id, rol, es_dueno: bool,
-              hoy: datetime.date, existe, parecido, bloqueados: dict, solicitud_abierta, listar_despues=None) -> list:
+              ahora: datetime.datetime, altas: Altas | None, existe, parecido, bloqueados: dict, solicitud_abierta,
+              listar_despues=None) -> list:
     """Motivos de rechazo de un cambio de @ de `viejo` a `nuevo`.
 
     `leer(ruta, lado)` da los bytes de `main` («antes») o de tras la propuesta («despues»); `despues_sueltos` las rutas
     de los archivos sueltos tras la propuesta (para ver que no queda ningún parche en la carpeta vieja); `rol` es el
-    del autor en `viejo` (de los miembros activos de `main`); `existe(arroba)` None si el @ está libre, o por qué no
+    del autor en `viejo` (de los miembros activos de `main`); `ahora` el instante en que se juzga y `altas` las de
+    `main` (`Altas`: con ellas se sabe cuándo fue el cambio anterior, para el límite de 30 días; la propuesta no
+    escribe ni se le pide ninguna fecha); `existe(arroba)` None si el @ está libre, o por qué no
     (es de un canal de `main`, o lo ha dejado uno hace menos de 24 h); `parecido(texto)` por qué se confunde con otro canal
-    o con un nombre reservado, o None; `bloqueados` los @ vetados por el Dueño; `solicitud_abierta(arroba)` el texto de
-    una solicitud suya sin resolver en `main`, o None. `listar_despues(carpeta)` da todas las rutas que quedan bajo
+    o con un nombre reservado, o None; `bloqueados` los @ vetados por el Dueño; `solicitud_abierta(arroba, uid)` el
+    texto de una solicitud suya sin resolver en `main`, o None. `listar_despues(carpeta)` da todas las rutas que quedan bajo
     `carpeta` tras la propuesta (sin él, solo se miran los archivos fijos, el logo y los sueltos).
 
     Lo que se mueve se compara por el SHA de su blob (`Cambio.sha_antes` del borrado y `sha_despues` del añadido, de
@@ -243,22 +274,29 @@ def comprobar(viejo: str, nuevo: str, cambios, leer, despues_sueltos: dict, *, a
         motivos.append(f"{arroba} no está activo: un canal retirado o en pausa no cambia de @.")
     if (problema := parecido(nuevo)):
         motivos.append(f"El @{nuevo} {problema}.")
-    if (abierta := solicitud_abierta(viejo)):
+    uid = canales.uid_de(viejo, antes)
+    if (abierta := solicitud_abierta(viejo, uid)):
         motivos.append(f"{arroba} tiene una solicitud sin resolver ({abierta}): espera a que se resuelva y cambia el @ "
                        "después.")
-    ultimo = ultimo_cambio(antes)
-    if ultimo is not None and (hoy - ultimo).days < DIAS_ENTRE_CAMBIOS and not es_dueno:
-        siguiente = ultimo + datetime.timedelta(days=DIAS_ENTRE_CAMBIOS)
-        motivos.append(f"{arroba} cambió de @ el {ultimo.isoformat()}: como mucho, una vez cada {DIAS_ENTRE_CAMBIOS} "
-                       f"días (el próximo, desde el {siguiente.isoformat()}).")
+    ultimo = ultimo_cambio(viejo, antes, altas, ahora)
+    plazo = datetime.timedelta(days=DIAS_ENTRE_CAMBIOS)
+    if ultimo is not None and ahora - ultimo < plazo and not es_dueno:
+        def legible(instante):
+            return texto_hora(instante).replace("T", " a las ").replace("Z", " (UTC)")
+        motivos.append(f"{arroba} cambió de @ el {legible(ultimo)}: como mucho, una vez cada {DIAS_ENTRE_CAMBIOS} "
+                       f"días (el próximo, desde el {legible(ultimo + plazo)}).")
 
-    # canal.json: el nuevo vale como canal.json de su carpeta y solo cambian `id` e `idAnteriores`.
+    # canal.json: el nuevo vale como canal.json de su carpeta y solo cambian `id`, `idAnteriores` y, si antes no iba
+    # escrito, `uid` (que se escribe con el de siempre).
     errores = canales.validar_canal(despues, nuevo, ruta_nueva)
     if errores:
         return motivos + errores
-    if _sin(antes, "id", "idAnteriores") != _sin(despues, "id", "idAnteriores"):
+    if _sin(antes, "id", "idAnteriores", "uid") != _sin(despues, "id", "idAnteriores", "uid"):
         motivos.append(f"`{ruta_nueva}`: en un cambio de @ solo cambian `id` e `idAnteriores`; lo demás se cambia "
                        "aparte, desde Ajustes del canal.")
+    if despues.get("uid") != uid:
+        motivos.append(f"`{ruta_nueva}` › `uid`: tiene que ser `{uid}`, el de siempre. El `uid` de un canal no cambia "
+                       "nunca, tampoco al cambiar de @.")
     previas = antes.get("idAnteriores", [])
     if not isinstance(previas, list):
         return motivos + [f"`{ruta_vieja}` › `idAnteriores` de `main` no es una lista: hasta que el Dueño del programa "
@@ -267,17 +305,10 @@ def comprobar(viejo: str, nuevo: str, cambios, leer, despues_sueltos: dict, *, a
     if not isinstance(filas, list) or len(filas) != len(previas) + 1 or filas[:-1] != previas \
             or not isinstance(filas[-1], dict):
         motivos.append(f"`{ruta_nueva}` › `idAnteriores`: tiene que ser el de antes con una fila más al final, la del "
-                       f"@ viejo (`{{ \"id\": \"{viejo}\", \"hasta\": \"{hoy.isoformat()}\" }}`).")
-    else:
-        fila = filas[-1]
-        hasta, desde = _fecha(fila.get("hasta")), fila.get("desde")
-        if fila.get("id") != viejo:
-            motivos.append(f"`{ruta_nueva}` › `idAnteriores`: la fila nueva es la de @{viejo}.")
-        if hasta != hoy:
-            motivos.append(f"`{ruta_nueva}` › `idAnteriores`: `hasta` tiene que ser la fecha de hoy ({hoy.isoformat()}, "
-                           "UTC).")
-        if desde is not None and (_fecha(desde) is None or hasta is None or _fecha(desde) > hasta):
-            motivos.append(f"`{ruta_nueva}` › `idAnteriores`: `desde` tiene que ser una fecha anterior a `hasta`.")
+                       f"@ viejo (`{{ \"id\": \"{viejo}\" }}`).")
+    elif filas[-1].get("id") != viejo:
+        # `hasta` y `desde` de la fila nueva no se miran: el día y la hora del cambio son los de la fusión (git).
+        motivos.append(f"`{ruta_nueva}` › `idAnteriores`: la fila nueva es la de @{viejo}.")
     if len(filas if isinstance(filas, list) else []) > TOPE_ANTERIORES:
         motivos.append(f"`{ruta_nueva}` › `idAnteriores`: como mucho {TOPE_ANTERIORES} @ anteriores.")
 

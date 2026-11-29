@@ -116,3 +116,23 @@ def motivo(texto_parcheador, texto_catalogo, cuerpo):
         return (f"Esta propuesta se hizo con el parcheador v{marca.lstrip('vV')}: para editar en el Modo equipo hace "
                 f"falta la v{texto_minima} o posterior. Actualiza el parcheador y vuelve a enviar el cambio.")
     return None
+
+
+def minima_del_programa(texto_parcheador):
+    """El texto de `launcher.versionMinima` de `programa/parcheador.json` de `main` (texto o bytes) si es una versión,
+    o None si no hay archivo, no se puede leer, no la lleva, está vacía o está mal escrita. Es la versión por debajo
+    de la cual el parcheador obliga a actualizarse: la que tienen, como poco, todos los que lo usan."""
+    if isinstance(texto_parcheador, bytes):
+        try:
+            texto_parcheador = texto_parcheador.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(texto_parcheador, str):
+        return None
+    try:
+        datos = json.loads(texto_parcheador)
+    except (ValueError, RecursionError):
+        return None
+    launcher = datos.get("launcher") if isinstance(datos, dict) else None
+    valor = launcher.get("versionMinima") if isinstance(launcher, dict) else None
+    return valor.strip() if isinstance(valor, str) and leer_version(valor) is not None else None

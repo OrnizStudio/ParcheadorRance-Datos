@@ -24,6 +24,37 @@ ID_CANAL = re.compile(r"^[a-z0-9_]{3,20}\Z")
 # PROGRAMA de Modo equipo (`programa/…`), y la app descarta un canal con ese @ (LectorCanalesCuenta.IdValido). Solo el
 # @ exacto: un nombre como «Programa de traducción» sí vale.
 ARROBAS_DEL_PROGRAMA = ("programa",)
+# El `uid` de un canal (docs/canales.md §7.1): su identidad fija, que no cambia aunque cambie de @. Lo genera la app al
+# crear el canal: `c-` y 12 hexadecimales en minúscula. Lleva `-`, que un @ no puede llevar: ningún @ tiene forma de
+# uid y ningún uid nuevo vale como @. Un canal de antes de los uid no lo lleva escrito: su uid es su @ (y, si cambia
+# de @, el que tenía entonces, que desde ese momento va escrito).
+UID_NUEVO = re.compile(r"^c-[0-9a-f]{12}\Z")
+
+
+def uid_valido(valor) -> bool:
+    """¿Vale como `uid` escrito en un `canal.json`? Uno nuevo (`c-…`) o el @ que tenía un canal de antes de los uid."""
+    return isinstance(valor, str) and (UID_NUEVO.match(valor) is not None or ID_CANAL.match(valor) is not None)
+
+
+def uid_de(carpeta: str, canal_json) -> str:
+    """El uid de un canal: el `uid` de su `canal.json` si lo lleva (y vale); si no, su @ (el nombre de su carpeta)."""
+    valor = canal_json.get("uid") if isinstance(canal_json, dict) else None
+    return valor if uid_valido(valor) else carpeta
+
+
+def uids_de(archivos: dict) -> dict:
+    """{@: uid} de cada `canales/<@>/canal.json` de `archivos` ({ruta: bytes}); uno ilegible cuenta con su @."""
+    resultado = {}
+    for ruta, datos in archivos.items():
+        partes = ruta.split("/")
+        if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json":
+            continue
+        try:
+            objeto = json.loads(datos)
+        except (ValueError, RecursionError, TypeError):
+            objeto = None
+        resultado[partes[1]] = uid_de(partes[1], objeto)
+    return resultado
 CUENTA_GITHUB = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 HASH_VALIDO = re.compile(r"^blake3:[0-9a-f]{64}\Z")
@@ -538,7 +569,7 @@ def leer_lista_negra(objeto, ruta: str):
 
 # ───────────────────────────────────────── canal.json ─────────────────────────────────────────
 
-CAMPOS_CANAL = ("esquema", "id", "nombre", "descripcion", "logo", "contacto", "paquetes", "adultos", "normasAceptadas",
+CAMPOS_CANAL = ("esquema", "id", "uid", "nombre", "descripcion", "logo", "contacto", "paquetes", "adultos", "normasAceptadas",
                 "creado", "estado", "oculto", "verificacion", "idAnteriores")
 CAMPOS_CONTACTO = ("issues", "correo", "web", "enlaces")
 CAMPOS_VERIFICACION = ("verificado", "desde", "motivo", "historial")
@@ -548,7 +579,7 @@ CAMPOS_HISTORIAL = ("fecha", "accion", "motivo", "por")
 ROL_CAMPO_CANAL = {
     "nombre": 3, "descripcion": 3, "logo": 3, "contacto": 3, "adultos": 3,
     "paquetes": 4, "normasAceptadas": 4, "estado": 4,
-    "verificacion": 5, "oculto": 5, "id": 5, "creado": 5, "idAnteriores": 5, "esquema": 5,
+    "verificacion": 5, "oculto": 5, "id": 5, "uid": 5, "creado": 5, "idAnteriores": 5, "esquema": 5,
 }
 
 
@@ -580,6 +611,9 @@ def validar_canal(objeto, carpeta: str, ruta: str) -> list:
         errores.append(f"`{ruta}`: falta `\"esquema\": 1`.")
     if objeto.get("id") != carpeta:
         errores.append(f"`{ruta}`: `id` tiene que ser `{carpeta}`, el nombre de su carpeta.")
+    if "uid" in objeto and not uid_valido(objeto["uid"]):
+        errores.append(f"`{ruta}`: `uid` tiene que ser `c-` y 12 hexadecimales en minúscula (lo pone el parcheador al "
+                       "crear el canal y no cambia).")
     for campo, maximo, minimo, saltos in (("nombre", LARGO_NOMBRE, 1, 0), ("descripcion", LARGO_DESCRIPCION, 0, 3)):
         if campo == "descripcion" and campo not in objeto:
             continue
@@ -649,8 +683,10 @@ def validar_canal(objeto, carpeta: str, ruta: str) -> list:
     anteriores = objeto.get("idAnteriores", [])
     if not isinstance(anteriores, list) or not all(
             isinstance(a, dict) and set(a) <= {"id", "hasta", "desde"} and isinstance(a.get("id"), str)
-            and ID_CANAL.match(a["id"]) and _es_fecha(a.get("hasta")) for a in anteriores):
-        errores.append(f"`{ruta}`: `idAnteriores` tiene que ser una lista de `{{ \"id\": …, \"hasta\": aaaa-mm-dd }}`.")
+            and ID_CANAL.match(a["id"]) and all(_es_fecha(a[k]) for k in ("hasta", "desde") if k in a)
+            for a in anteriores):
+        errores.append(f"`{ruta}`: `idAnteriores` tiene que ser una lista de `{{ \"id\": … }}` (con `hasta` y "
+                       "`desde`, si los lleva, aaaa-mm-dd).")
     return errores
 
 

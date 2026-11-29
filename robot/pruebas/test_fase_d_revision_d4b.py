@@ -139,7 +139,7 @@ class IdAnterioresEnMain(unittest.TestCase):
         canales_main = self.canales(archivos)
         self.assertEqual(["rance_viejo", "rance_2025"], canales_main["rance_es"]["idAnteriores"])
         # Sin @ anteriores, la entrada es la de siempre (mismas claves).
-        self.assertEqual({"id", "estado", "verificado", "paquetes", "adultos"}, set(canales_main["viejo"]))
+        self.assertEqual({"id", "uid", "estado", "verificado", "paquetes", "adultos"}, set(canales_main["viejo"]))
         # Y la app sigue leyendo un canales.json viejo sin el campo: es solo un campo más.
         self.assertNotIn("idAnteriores", canales_main["ornizen"])
 

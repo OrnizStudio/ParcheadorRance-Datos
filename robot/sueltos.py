@@ -101,7 +101,11 @@ def _hoy_vale(fecha, hoy: datetime.date) -> bool:
 
 
 def _alta_bien_formada(alta) -> bool:
-    if not isinstance(alta, dict) or set(alta) - set(CLAVES_ALTA) or set(alta) != set(CLAVES_ALTA):
+    """`{canal, cuenta, fecha}` y, si lo lleva, `uid`: el del canal (su identidad fija; el @ puede cambiar de manos)."""
+    if not isinstance(alta, dict) or set(alta) - {"uid"} != set(CLAVES_ALTA):
+        return False
+    if "uid" in alta and not (isinstance(alta["uid"], str)
+                              and re.fullmatch(r"c-[0-9a-f]{12}|[a-z0-9_]{3,20}", alta["uid"]) is not None):
         return False
     canal, cuenta, fecha = alta["canal"], alta["cuenta"], alta["fecha"]
     return (isinstance(canal, str) and re.fullmatch(r"[a-z0-9_]{3,20}", canal) is not None
@@ -193,12 +197,13 @@ def _estado_central(archivos: dict, jid: str) -> str:
 
 
 def comprobar(cambios, antes: dict, despues: dict, rol_por_canal: dict, autor_id, es_dueno: bool,
-              hoy: datetime.date | None = None) -> list:
+              hoy: datetime.date | None = None, uids: dict | None = None) -> list:
     """Motivos de rechazo de lo que la propuesta cambia en los archivos sueltos (lista vacía = nada que objetar aquí).
 
     `cambios` son (ruta, estado) de la propuesta que cumplen `de_los_sueltos`. `antes` y `despues` son {ruta: bytes}
     con los archivos sueltos (y los `canal.json`) de `main` y tras la propuesta. `rol_por_canal` = {canal: rol del
-    autor} (1–4, como `permisos.Rol`), leído de `main`.
+    autor} (1–4, como `permisos.Rol`), leído de `main`. `uids` = {@: uid} de los canales de `main`: con él, el
+    `alta` de un juego o una edición nuevos tiene que llevar el `uid` de su canal (salvo que sea igual que su @).
     """
     hoy = hoy or datetime.datetime.now(datetime.timezone.utc).date()
     motivos = []
@@ -256,7 +261,7 @@ def comprobar(cambios, antes: dict, despues: dict, rol_por_canal: dict, autor_id
         previo = None
         if ruta in antes:
             previo = _leer(antes[ruta], ruta, [])
-        motivos += _reglas(ruta, tipo, previo, objeto, rol_por_canal, autor_id, hoy)
+        motivos += _reglas(ruta, tipo, previo, objeto, rol_por_canal, autor_id, hoy, uids)
     motivos += _coherencia(cambios, despues, es_dueno, antes)
     return list(dict.fromkeys(motivos))
 
@@ -318,7 +323,7 @@ def _forma(ruta, tipo, objeto) -> list:
     return motivos
 
 
-def _reglas(ruta, tipo, previo, objeto, rol_por_canal, autor_id, hoy) -> list:
+def _reglas(ruta, tipo, previo, objeto, rol_por_canal, autor_id, hoy, uids=None) -> list:
     if not isinstance(objeto, dict):
         return []
     motivos = []
@@ -342,6 +347,10 @@ def _reglas(ruta, tipo, previo, objeto, rol_por_canal, autor_id, hoy) -> list:
                 if rol_por_canal.get(alta["canal"], 0) < minimo:
                     motivos.append(f"`{ruta}` › `alta.canal`: dar de alta {'un juego' if tipo[0] == 'juego' else 'una edición'} "
                                    f"lo hace {quien} del canal, y en @{alta['canal']} no lo eres.")
+                uid = uids.get(alta["canal"]) if uids is not None else None
+                if uid is not None and alta.get("uid", alta["canal"]) != uid:
+                    motivos.append(f"`{ruta}` › `alta.uid`: tiene que ser `{uid}`, el `uid` de @{alta['canal']} (lo "
+                                   "pone el parcheador).")
             if tipo[0] == "juego" and objeto.get("estado", "activo") != "activo":
                 motivos.append(f"`{ruta}`: un juego nuevo empieza `activo`; retirarlo o bloquearlo es del Dueño del "
                                "programa.")
