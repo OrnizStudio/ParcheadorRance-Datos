@@ -1,34 +1,67 @@
 {
   "esquema": 1,
-  "versionCatalogo": 39,
+  "versionCatalogo": 40,
   "launcher": {
-    "ultimaVersion": "0.4.4",
+    "ultimaVersion": "0.4.0",
     "versionMinima": "",
     "motivoUrgente": "",
-    "novedades": ["Los canales pueden cambiar de @: el antiguo queda bloqueado 24 horas y lleva al canal nuevo durante 90 días.", "Lo instalado y lo suscrito siguen al canal aunque cambie de @.", "Aceptar desde el parcheador una invitación a un canal.", "Aviso cuando un nombre se parece a otro por letras que se confunden (0 y O, l e I).", "El Modo equipo avisa si tu versión es demasiado antigua para editar."],
-    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.4/ParcheadorOrnizen-0.4.4-win-x64.zip",
-    "tamano": 26273482,
-    "hash": "blake3:0f4ff932233afac4b350c8a8d2602f86607067dd5367a01ae638de8d4b63d742"
+    "novedades": ["Canales: además del canal oficial de Ornizen, ahora puedes descubrir y seguir otros canales de traducción desde el directorio de canales.", "Primera vez: eliges a qué canales te suscribes; con un botón te suscribes al oficial.", "Cada juego muestra los parches de los canales que sigues y puedes elegir cuál instalar.", "Modo equipo: CMS por canal con selector de canal, cola de subidas por canal y solicitudes al Dueño del programa.", "Crear mi canal: pide tu propio canal desde la app (se activará cuando el directorio de canales esté abierto).", "Textos en inglés revisados y muchos arreglos de estabilidad."],
+    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.0/ParcheadorOrnizen-0.4.0-win-x64.zip",
+    "tamano": 25684081,
+    "hash": "blake3:33fe127c3a7312a1c84547b8384530d6e659771b9daa8d32317c0cd1f52aad44"
   },
+  "grupo": { "nombre": "canal1" },
+  "etiquetas": [
+    { "id": "adultos", "nombre": "+18", "color": "rojo", "icono": "aviso", "descripcion": "Contenido para adultos. Solo mayores de 18 años." },
+    { "id": "traduccion", "nombre": "Traducción", "color": "violeta", "descripcion": "Textos del juego en español." },
+    { "id": "doblaje", "nombre": "Doblaje", "color": "violeta", "descripcion": "Audio del juego en español.", "icono": "aviso" },
+    { "id": "mod", "nombre": "Mod", "color": "ambar", "descripcion": "Contenido nuevo o cambios en la jugabilidad." },
+    { "id": "arreglo", "nombre": "Arreglo", "color": "rojo", "icono": "ia", "descripcion": "Corrige errores que el estudio nunca arregló." },
+    { "id": "mejora-tecnica", "nombre": "Mejora técnica", "color": "gris", "descripcion": "Panorámico, más fps o más resolución." },
+    { "id": "accesibilidad", "nombre": "Accesibilidad", "color": "azul", "icono": "info", "descripcion": "Subtítulos, modos para daltonismo o letra más legible." },
+    { "id": "restauracion", "nombre": "Restauración", "color": "violeta", "descripcion": "Recupera contenido recortado del juego." },
+    { "id": "pack", "nombre": "Pack", "color": "gris", "icono": "ia", "descripcion": "Varios mods probados juntos." },
+    { "id": "en-pruebas", "nombre": "En pruebas", "color": "ambar", "icono": "aviso", "descripcion": "Versión que aún no es estable." }
+  ],
   "juegos": [
     {
+      "id": "sengoku-rance",
+      "titulo": "Sengoku Rance",
+      "tituloCorto": "Sengoku Rance",
+      "tituloOriginal": "SengokuRance",
+      "sinopsis": "",
+      "habilitado": false,
+      "orden": 10,
+      "estado": "proximamente",
+      "ediciones": []
+    },
+    {
       "id": "prueba",
-      "habilitado": true,
-      "pruebas": true,
-      "orden": 9999,
       "titulo": "Juego de prueba2",
       "tituloCorto": "Prueba",
-      "estado": "completo",
-      "progreso": { "traduccion": 100, "revision": 100, "imagenes": 0 },
+      "tituloOriginal": "TestGameTwo",
       "sinopsis": "Un juego inventado para probar el parcheador de principio a fin: instalar, verificar y quitar un parche de verdad. No es un juego real y solo lo ve el equipo.",
       "deteccion": {
         "ejecutables": ["JuegoDePrueba.exe"]
+      },
+      "habilitado": true,
+      "pruebas": true,
+      "orden": 9999,
+      "etiquetas": ["adultos"],
+      "estado": "completo",
+      "progreso": { "traduccion": 100, "revision": 100, "imagenes": 0 },
+      "parche": {
+        "version": "0.1.0",
+        "fecha": "2026-11-17",
+        "notas": "Parche de prueba: traduce Datos/textos.dat y añade Fuentes/fuente-de-prueba.ttf.",
+        "paquetes": [
+          { "edicion": "unica", "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/prueba-0.1.0/prueba-unica-0.1.0.zip", "tamano": 20931, "hash": "blake3:08ca910a35a60ef4d03a88794e0fdc3784ab4015a4942adbe09b6beac8c6bece" }
+        ]
       },
       "ediciones": [
         {
           "id": "unica",
           "nombre": "Única",
-          "contenido": { "texto": true, "imagenes": false, "testing": "hecho" },
           "huella": [
             { "ruta": "Datos/graficos.dat", "tamano": 300000, "hashParcial": "blake3:7c8ab83cb16ab6efc1ced665d0c3083c4d6a27a46bac918e15cb4637685cb729", "hash": "blake3:84365b961bad7578f0ee1f8ff05489bebe5e79b047eca1e7ddfd1d6fa4db74d3" },
             { "ruta": "Datos/textos.dat", "tamano": 316394, "hashParcial": "blake3:778a0528f64eae43a307a6db4784ceaa8498e9f0f5faf674b9ca13932b7f2713", "hash": "blake3:4dfe2eeb2073ba74db1b9d95c6bed3651874c7ebe9b374c4bba253f5246ba394" },
@@ -43,43 +76,10 @@
                 { "ruta": "Fuentes/fuente-de-prueba.ttf", "tamano": 20000, "hashParcial": "blake3:8e5de6195e118a0b597481721d8f47133696bd1097518038aa367d5b30a8f795", "hash": "blake3:84f2d3e039c7a48e00d24e8036a7519ff35f28a89401431ee6024fb091fce7b4" }
               ]
             }
-          ]
+          ],
+          "contenido": { "texto": true, "imagenes": false, "testing": "hecho" }
         }
-      ],
-      "parche": {
-        "version": "0.1.0",
-        "fecha": "2026-11-17",
-        "notas": "Parche de prueba: traduce Datos/textos.dat y añade Fuentes/fuente-de-prueba.ttf.",
-        "paquetes": [
-          { "edicion": "unica", "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/prueba-0.1.0/prueba-unica-0.1.0.zip", "tamano": 20931, "hash": "blake3:08ca910a35a60ef4d03a88794e0fdc3784ab4015a4942adbe09b6beac8c6bece" }
-        ]
-      },
-      "etiquetas": ["adultos"],
-      "tituloOriginal": "TestGameTwo"
-    },
-    {
-      "id": "sengoku-rance",
-      "habilitado": false,
-      "orden": 10,
-      "titulo": "Sengoku Rance",
-      "tituloCorto": "Sengoku Rance",
-      "tituloOriginal": "SengokuRance",
-      "estado": "proximamente",
-      "sinopsis": "",
-      "ediciones": []
+      ]
     }
-  ],
-  "etiquetas": [
-    { "id": "adultos", "nombre": "+18", "color": "rojo", "icono": "aviso", "descripcion": "Contenido para adultos. Solo mayores de 18 años." },
-    { "id": "traduccion", "nombre": "Traducción", "color": "violeta", "descripcion": "Textos del juego en español." },
-    { "id": "doblaje", "nombre": "Doblaje", "color": "violeta", "descripcion": "Audio del juego en español.", "icono": "aviso" },
-    { "id": "mod", "nombre": "Mod", "color": "ambar", "descripcion": "Contenido nuevo o cambios en la jugabilidad." },
-    { "id": "arreglo", "nombre": "Arreglo", "color": "rojo", "icono": "ia", "descripcion": "Corrige errores que el estudio nunca arregló." },
-    { "id": "mejora-tecnica", "nombre": "Mejora técnica", "color": "gris", "descripcion": "Panorámico, más fps o más resolución." },
-    { "id": "accesibilidad", "nombre": "Accesibilidad", "color": "azul", "icono": "info", "descripcion": "Subtítulos, modos para daltonismo o letra más legible." },
-    { "id": "restauracion", "nombre": "Restauración", "color": "violeta", "descripcion": "Recupera contenido recortado del juego." },
-    { "id": "pack", "nombre": "Pack", "color": "gris", "icono": "ia", "descripcion": "Varios mods probados juntos." },
-    { "id": "en-pruebas", "nombre": "En pruebas", "color": "ambar", "icono": "aviso", "descripcion": "Versión que aún no es estable." }
-  ],
-  "grupo": { "nombre": "canal1" }
+  ]
 }
