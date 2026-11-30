@@ -19,18 +19,76 @@ from dataclasses import dataclass, field
 
 CARPETA_CANALES = "canales/"
 CANAL_OFICIAL = "ornizen"
-ID_CANAL = re.compile(r"^[a-z0-9_]{3,20}$")
+ID_CANAL = re.compile(r"^[a-z0-9_]{3,20}\Z")
 # @ que ningún canal puede tener, ni siquiera creado por el Dueño: `programa` es el prefijo de las ramas de la zona
 # PROGRAMA de Modo equipo (`programa/…`), y la app descarta un canal con ese @ (LectorCanalesCuenta.IdValido). Solo el
 # @ exacto: un nombre como «Programa de traducción» sí vale.
 ARROBAS_DEL_PROGRAMA = ("programa",)
-CUENTA_GITHUB = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
-FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-HASH_VALIDO = re.compile(r"^blake3:[0-9a-f]{64}$")
-# «.» y «..» no son repositorios (la app usa esta lista como lista blanca de descargas).
-REPOSITORIO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$")
-RUTA_SEGURA = re.compile(r"^[a-z0-9._/-]+$")
+# El `uid` de un canal (docs/canales.md §7.1): su identidad fija, que no cambia aunque cambie de @. Lo genera la app al
+# crear el canal: `c-` y 12 hexadecimales en minúscula. Lleva `-`, que un @ no puede llevar: ningún @ tiene forma de
+# uid y ningún uid nuevo vale como @. Un canal de antes de los uid no lo lleva escrito: su uid es su @ (y, si cambia
+# de @, el que tenía entonces, que desde ese momento va escrito).
+UID_NUEVO = re.compile(r"^c-[0-9a-f]{12}\Z")
+
+
+def uid_valido(valor) -> bool:
+    """¿Vale como `uid` escrito en un `canal.json`? Uno nuevo (`c-…`) o el @ que tenía un canal de antes de los uid."""
+    return isinstance(valor, str) and (UID_NUEVO.match(valor) is not None or ID_CANAL.match(valor) is not None)
+
+
+def uid_de(carpeta: str, canal_json) -> str:
+    """El uid de un canal: el `uid` de su `canal.json` si lo lleva (y vale); si no, su @ (el nombre de su carpeta)."""
+    valor = canal_json.get("uid") if isinstance(canal_json, dict) else None
+    return valor if uid_valido(valor) else carpeta
+
+
+def uid_escrito_tal_cual(datos, canal_json) -> bool:
+    """¿Va el `uid` de ese `canal.json` escrito tal cual en su texto (`"uid": "c-0123456789ab"`), sin escapes JSON
+    (un `0` escrito como barra invertida, `u` y `0030` dice lo mismo al leerlo, pero no es ese texto)? `datos` son los bytes del archivo y
+    `canal_json` lo leído de ellos. Sin `uid`, o con uno que no vale (eso lo dice `validar_canal`), no hay nada que
+    exigir.
+
+    Hace falta para que un `uid` no se reutilice nunca: `permisos.uid_usado_en` lo busca en el historial por su texto
+    (`git log -G<uid>`), y uno escrito con escapes no lo encontraría."""
+    uid = canal_json.get("uid") if isinstance(canal_json, dict) else None
+    if not uid_valido(uid):
+        return True
+    if not isinstance(datos, (bytes, bytearray)):
+        return False
+    return re.search(rb'"uid"\s*:\s*"' + re.escape(uid.encode("ascii")) + rb'"', bytes(datos)) is not None
+
+
+def motivo_uid_con_escapes(ruta: str) -> str:
+    return (f"`{ruta}` › `uid`: tiene que ir escrito tal cual, `\"uid\": \"…\"`, sin escapes JSON (`\\u…`) ni en la "
+            "clave ni en el valor: el robot busca los `uid` ya usados por su texto. Vuelve a guardarlo desde el "
+            "parcheador.")
+
+
+def uids_de(archivos: dict) -> dict:
+    """{@: uid} de cada `canales/<@>/canal.json` de `archivos` ({ruta: bytes}); uno ilegible cuenta con su @."""
+    resultado = {}
+    for ruta, datos in archivos.items():
+        partes = ruta.split("/")
+        if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json":
+            continue
+        try:
+            objeto = json.loads(datos)
+        except (ValueError, RecursionError, TypeError):
+            objeto = None
+        resultado[partes[1]] = uid_de(partes[1], objeto)
+    return resultado
+CUENTA_GITHUB = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+HASH_VALIDO = re.compile(r"^blake3:[0-9a-f]{64}\Z")
+# «.» y «..» no son repositorios (la app usa esta lista como lista blanca de descargas). Todas las expresiones acaban
+# en `\Z` y no en `$`: `$` deja pasar un salto de línea al final («a/b\n»).
+REPOSITORIO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.\.?\Z)[A-Za-z0-9._-]{1,100}\Z")
+RUTA_SEGURA = re.compile(r"^[a-z0-9._/-]+\Z")
+# Los repositorios de esta organización son del programa: solo los declara el canal oficial (sin distinguir mayúsculas).
+ORGANIZACION_OFICIAL = "ornizstudio"
 EXTENSIONES_LOGO = (".png", ".webp", ".jpg", ".jpeg")
+# El id de un juego (el de `particion.ID_VALIDO`, que no se importa aquí para no traer el catálogo).
+ID_JUEGO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?\Z")
 
 
 def tipo_de_imagen(datos: bytes):
@@ -47,7 +105,7 @@ def tipo_de_imagen(datos: bytes):
 TIPO_POR_EXTENSION = {".png": "png", ".webp": "webp", ".jpg": "jpeg", ".jpeg": "jpeg"}
 
 # Topes (docs/canales.md §7.7). Se miran con el tamaño de git, antes de leer nada.
-TOPES = {"canal.json": 16 * 1024, "miembros.json": 128 * 1024, "lista-negra.json": 256 * 1024}
+TOPES = {"canal.json": 16 * 1024, "miembros.json": 128 * 1024, "lista-negra.json": 256 * 1024, "ficha.json": 16 * 1024}
 TOPE_LOGO = 512 * 1024
 # Consultas a GitHub (el nombre de una cuenta por su id, su rol en el canal oficial) que una propuesta puede provocar.
 # Cada una gasta cuota del token del robot: sin tope, una propuesta con cientos de filas lo dejaría sin cuota y sin
@@ -210,7 +268,7 @@ _CONFUNDIBLES = str.maketrans({
     # cirílico
     "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c", "т": "t",
     "у": "y", "х": "x", "ѕ": "s", "і": "i", "ї": "i", "ј": "j", "ԁ": "d", "ԛ": "q", "ԝ": "w", "һ": "h", "ӏ": "l",
-    "п": "n", "г": "r", "ь": "b", "з": "e",
+    "п": "n", "г": "r", "ь": "b", "з": "e", "я": "r", "ᴙ": "r",
     # griego
     "α": "a", "β": "b", "ε": "e", "η": "n", "ι": "i", "κ": "k", "μ": "u", "ν": "v", "ο": "o", "ρ": "p", "τ": "t",
     "υ": "u", "χ": "x", "ω": "w", "ζ": "z", "γ": "y",
@@ -533,7 +591,7 @@ def leer_lista_negra(objeto, ruta: str):
 
 # ───────────────────────────────────────── canal.json ─────────────────────────────────────────
 
-CAMPOS_CANAL = ("esquema", "id", "nombre", "descripcion", "logo", "contacto", "paquetes", "adultos", "normasAceptadas",
+CAMPOS_CANAL = ("esquema", "id", "uid", "nombre", "descripcion", "logo", "contacto", "paquetes", "adultos", "normasAceptadas",
                 "creado", "estado", "oculto", "verificacion", "idAnteriores")
 CAMPOS_CONTACTO = ("issues", "correo", "web", "enlaces")
 CAMPOS_VERIFICACION = ("verificado", "desde", "motivo", "historial")
@@ -543,8 +601,28 @@ CAMPOS_HISTORIAL = ("fecha", "accion", "motivo", "por")
 ROL_CAMPO_CANAL = {
     "nombre": 3, "descripcion": 3, "logo": 3, "contacto": 3, "adultos": 3,
     "paquetes": 4, "normasAceptadas": 4, "estado": 4,
-    "verificacion": 5, "oculto": 5, "id": 5, "creado": 5, "idAnteriores": 5, "esquema": 5,
+    "verificacion": 5, "oculto": 5, "id": 5, "uid": 5, "creado": 5, "idAnteriores": 5, "esquema": 5,
 }
+
+
+def dueno_de_repositorio(repositorio: str) -> str:
+    """La cuenta u organización de un «dueño/nombre», para comparar (sin distinguir mayúsculas, como GitHub)."""
+    return repositorio.split("/", 1)[0].casefold()
+
+
+def repositorios_ajenos(paquetes, canal: str, de_otros: dict, antes=()) -> list:
+    """Motivos si `paquetes` declara un repositorio que en `main` ya es de otro canal (`de_otros` = {repositorio en
+    minúsculas: @}). Los que el canal ya tenía (`antes`) no cuentan: un canal no se queda sin poder cambiar nada por algo
+    que ya estaba así."""
+    if not isinstance(paquetes, list):
+        return []
+    tenia = {p.casefold() for p in antes if isinstance(p, str)} if isinstance(antes, list) else set()
+    motivos = []
+    for p in paquetes:
+        if isinstance(p, str) and p.casefold() not in tenia and de_otros.get(p.casefold(), canal) != canal:
+            motivos.append(f"`paquetes`: `{p}` ya es el repositorio de @{de_otros[p.casefold()]}. Cada repositorio de "
+                           "paquetes es de un solo canal.")
+    return motivos
 
 
 def validar_canal(objeto, carpeta: str, ruta: str) -> list:
@@ -555,6 +633,9 @@ def validar_canal(objeto, carpeta: str, ruta: str) -> list:
         errores.append(f"`{ruta}`: falta `\"esquema\": 1`.")
     if objeto.get("id") != carpeta:
         errores.append(f"`{ruta}`: `id` tiene que ser `{carpeta}`, el nombre de su carpeta.")
+    if "uid" in objeto and not uid_valido(objeto["uid"]):
+        errores.append(f"`{ruta}`: `uid` tiene que ser `c-` y 12 hexadecimales en minúscula (lo pone el parcheador al "
+                       "crear el canal y no cambia).")
     for campo, maximo, minimo, saltos in (("nombre", LARGO_NOMBRE, 1, 0), ("descripcion", LARGO_DESCRIPCION, 0, 3)):
         if campo == "descripcion" and campo not in objeto:
             continue
@@ -577,7 +658,7 @@ def validar_canal(objeto, carpeta: str, ruta: str) -> list:
             errores.append(f"`{ruta}`: `contacto.issues` tiene que ser true o false.")
         correo = contacto.get("correo")
         if correo is not None and (not isinstance(correo, str) or len(correo) > 254
-                                   or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", correo)):
+                                   or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+\Z", correo)):
             errores.append(f"`{ruta}`: `contacto.correo` no es una dirección de correo.")
         if contacto.get("web") is not None and not _url_https(contacto["web"]):
             errores.append(f"`{ruta}`: `contacto.web` tiene que empezar por `https://`.")
@@ -588,10 +669,13 @@ def validar_canal(objeto, carpeta: str, ruta: str) -> list:
             errores.append(f"`{ruta}`: `contacto.enlaces` tiene que ser una lista de como mucho {MAX_ENLACES} "
                            "`{ \"tipo\": …, \"url\": \"https://…\" }`.")
     paquetes = objeto.get("paquetes", [])
-    if not isinstance(paquetes, list) or len(paquetes) > MAX_PAQUETES or len(set(map(str, paquetes))) != len(paquetes) \
+    if not isinstance(paquetes, list) or len(paquetes) > MAX_PAQUETES \
+            or len({str(p).casefold() for p in paquetes}) != len(paquetes) \
             or not all(isinstance(p, str) and REPOSITORIO.match(p) for p in paquetes):
         errores.append(f"`{ruta}`: `paquetes` tiene que ser una lista de como mucho {MAX_PAQUETES} repositorios "
-                       "`dueño/nombre`, sin repetir.")
+                       "`dueño/nombre`, sin repetir (sin distinguir mayúsculas).")
+    elif carpeta != CANAL_OFICIAL and any(dueno_de_repositorio(p) == ORGANIZACION_OFICIAL for p in paquetes):
+        errores.append(f"`{ruta}`: `paquetes` no puede llevar repositorios de OrnizStudio: son del canal oficial.")
     for campo in ("adultos", "oculto"):
         if campo in objeto and not isinstance(objeto[campo], bool):
             errores.append(f"`{ruta}`: `{campo}` tiene que ser true o false.")
@@ -621,8 +705,166 @@ def validar_canal(objeto, carpeta: str, ruta: str) -> list:
     anteriores = objeto.get("idAnteriores", [])
     if not isinstance(anteriores, list) or not all(
             isinstance(a, dict) and set(a) <= {"id", "hasta", "desde"} and isinstance(a.get("id"), str)
-            and ID_CANAL.match(a["id"]) and _es_fecha(a.get("hasta")) for a in anteriores):
-        errores.append(f"`{ruta}`: `idAnteriores` tiene que ser una lista de `{{ \"id\": …, \"hasta\": aaaa-mm-dd }}`.")
+            and ID_CANAL.match(a["id"]) and all(_es_fecha(a[k]) for k in ("hasta", "desde") if k in a)
+            for a in anteriores):
+        errores.append(f"`{ruta}`: `idAnteriores` tiene que ser una lista de `{{ \"id\": … }}` (con `hasta` y "
+                       "`desde`, si los lleva, aaaa-mm-dd).")
+    return errores
+
+
+# ───────────────────────────────────────── ficha.json ─────────────────────────────────────────
+# La ficha pública del canal (docs/canales.md §1.4): lo que el canal cuenta de sí mismo en su ficha del parcheador. Va
+# aparte de `canal.json` porque la cambian el Propietario y los Administradores (el Editor no) y para que un error en
+# ella no deje al canal sin publicarse. Lo que se calcula (desde cuándo existe, sus cifras y su equipo) no se guarda.
+
+CAMPOS_FICHA = ("esquema", "descripcion", "idiomas", "tipos", "enlaces", "enCurso", "destacado")
+CAMPOS_ENLACE_FICHA = ("tipo", "texto", "url")
+CAMPOS_EN_CURSO = ("nombre", "tipo", "progreso", "actualizado")
+LARGO_DESCRIPCION_FICHA = 500
+SALTOS_DESCRIPCION_FICHA = 3
+MAX_IDIOMAS_FICHA = 8
+# Lista cerrada (ISO 639-1): la app sabe nombrarlos todos en español y en inglés.
+IDIOMAS_FICHA = ("es", "en", "ca", "gl", "eu", "pt", "fr", "it", "de", "nl", "pl", "ru", "uk", "ja", "zh", "ko")
+TIPOS_FICHA = ("completa", "parcial", "mod")
+TIPOS_ENLACE_FICHA = ("discord", "web", "apoyo", "github", "otro")
+MAX_ENLACES_FICHA = 4
+LARGO_TEXTO_ENLACE_FICHA = 40
+LARGO_URL_FICHA = 300
+MAX_EN_CURSO = 5
+LARGO_NOMBRE_EN_CURSO = 60
+ROL_FICHA = 3  # Administrador (y el Propietario del canal, y el Dueño)
+# Un nombre de máquina con al menos un punto, en ASCII (un dominio con acentos va en punycode, `xn--…`: así no se
+# escribe una dirección que se ve igual que otra con letras de otro alfabeto).
+_HOST_URL = re.compile(r"^(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_RESTO_URL = re.compile(r"^[A-Za-z0-9\-._~%!$&'()*+,;=:@/?#]*\Z")
+
+
+def error_de_etiqueta_idn(etiqueta: str):
+    """Por qué una parte `xn--…` de un nombre de sitio engaña, o None. Se descodifica (punycode) y se rechaza si no
+    es punycode de verdad, si sale todo ASCII (`xn--` sin acentos), si mezcla alfabetos, si tiene invisibles, o si
+    está entera en otro alfabeto y cada letra se confunde con una latina (`xn--80ak6aa92e` = «аррӏе» en cirílico, que
+    se lee «apple»). Un dominio con acentos de verdad (`xn--espaol-zwa` = «español») vale."""
+    if not etiqueta.startswith("xn--"):
+        return None
+    codigo = etiqueta[4:]
+    try:
+        unicode_ = codigo.encode("ascii").decode("punycode")
+        canonico = unicode_.encode("punycode").decode("ascii")
+    except (UnicodeError, ValueError):
+        return "no es punycode válido"
+    if not unicode_ or canonico != codigo:
+        return "no es punycode válido"
+    if unicode_.isascii():
+        return "es punycode de algo sin acentos (escríbelo tal cual)"
+    if unicodedata.normalize("NFC", unicode_.lower()) != unicode_:
+        return "no está en minúsculas ni en forma NFC"
+    if (problema := error_de_texto(unicode_, 63)):
+        return problema
+    letras = [c for c in unicode_ if c not in "-0123456789"]
+    if letras and not any(_alfabeto(c) == "LATIN" for c in letras) and all(esqueleto(c) for c in letras):
+        return f"se lee como «{esqueleto(unicode_)}» con letras de otro alfabeto"
+    return None
+
+
+def error_de_url_ficha(url):
+    """Por qué una dirección de la ficha no vale, o None. Solo `https://`, en ASCII imprimible, de hasta 300, sin
+    usuario ni contraseña, sin puerto (salvo 443) y con un nombre de máquina de verdad (ni una IP ni `localhost`)."""
+    if not isinstance(url, str):
+        return "tiene que ser un texto"
+    if len(url) > LARGO_URL_FICHA:
+        return f"tiene {len(url)} caracteres y el máximo es {LARGO_URL_FICHA}"
+    if not url.startswith("https://"):
+        return "tiene que empezar por `https://`"
+    resto = url[len("https://"):]
+    corte = min((resto.find(c) for c in "/?#" if c in resto), default=len(resto))
+    autoridad, camino = resto[:corte], resto[corte:]
+    if "@" in autoridad:
+        return "no puede llevar usuario ni contraseña (`usuario:clave@`)"
+    host, dos_puntos, puerto = autoridad.partition(":")
+    if dos_puntos and puerto != "443":
+        return "no puede llevar un puerto"
+    if not _HOST_URL.match(host):
+        return "no tiene un nombre de sitio válido (en minúsculas y sin acentos; con acentos, en `xn--…`)"
+    for etiqueta in host.split("."):
+        if (problema := error_de_etiqueta_idn(etiqueta)):
+            return f"no tiene un nombre de sitio válido: `{etiqueta}` {problema}"
+    if not _RESTO_URL.match(camino) or "\\" in url:
+        return "tiene espacios, acentos u otros caracteres que no van en una dirección (escríbelos con `%`)"
+    return None
+
+
+def validar_ficha(objeto, ruta: str, hoy: datetime.date | None = None) -> list:
+    """Motivos por los que `ficha.json` no vale (lista vacía = vale). `hoy` (para que `enCurso.actualizado` no sea
+    futuro) se puede fijar en las pruebas; se deja un día de margen por los husos horarios."""
+    hoy = hoy or datetime.date.today()
+    if not isinstance(objeto, dict):
+        return [f"`{ruta}` tiene que ser un objeto `{{ … }}`."]
+    errores = _campos_desconocidos(f"`{ruta}`", objeto, CAMPOS_FICHA)
+    if objeto.get("esquema") != 1:
+        errores.append(f"`{ruta}`: falta `\"esquema\": 1`.")
+    if "descripcion" in objeto and (problema := error_de_texto(objeto["descripcion"], LARGO_DESCRIPCION_FICHA, 0,
+                                                                 SALTOS_DESCRIPCION_FICHA)):
+        errores.append(f"`{ruta}`: `descripcion` {problema}.")
+
+    for campo, validos, maximo in (("idiomas", IDIOMAS_FICHA, MAX_IDIOMAS_FICHA), ("tipos", TIPOS_FICHA, len(TIPOS_FICHA))):
+        lista = objeto.get(campo, [])
+        if not isinstance(lista, list) or len(lista) > maximo \
+                or not all(isinstance(x, str) and x in validos for x in lista) or len(set(lista)) != len(lista):
+            errores.append(f"`{ruta}`: `{campo}` tiene que ser una lista sin repetir de como mucho {maximo} de estos: "
+                           + ", ".join(f"`{v}`" for v in validos) + ".")
+
+    enlaces = objeto.get("enlaces", [])
+    if not isinstance(enlaces, list) or len(enlaces) > MAX_ENLACES_FICHA:
+        errores.append(f"`{ruta}`: `enlaces` tiene que ser una lista de como mucho {MAX_ENLACES_FICHA}.")
+    else:
+        vistas = set()
+        for i, e in enumerate(enlaces, 1):
+            donde = f"`{ruta}` › `enlaces` {i}"
+            if not isinstance(e, dict):
+                errores.append(f"{donde} tiene que ser `{{ \"tipo\": …, \"texto\": …, \"url\": \"https://…\" }}`.")
+                continue
+            errores += _campos_desconocidos(donde, e, CAMPOS_ENLACE_FICHA)
+            if e.get("tipo") not in TIPOS_ENLACE_FICHA:
+                errores.append(f"{donde}: `tipo` tiene que ser " + ", ".join(f"`{v}`" for v in TIPOS_ENLACE_FICHA) + ".")
+            if (problema := error_de_texto(e.get("texto"), LARGO_TEXTO_ENLACE_FICHA, 1)):
+                errores.append(f"{donde}: `texto` {problema}.")
+            if (problema := error_de_url_ficha(e.get("url"))):
+                errores.append(f"{donde}: `url` {problema}.")
+            elif e["url"] in vistas:
+                errores.append(f"{donde}: `url` está repetida.")
+            else:
+                vistas.add(e["url"])
+
+    en_curso = objeto.get("enCurso", [])
+    if not isinstance(en_curso, list) or len(en_curso) > MAX_EN_CURSO:
+        errores.append(f"`{ruta}`: `enCurso` tiene que ser una lista de como mucho {MAX_EN_CURSO} proyectos.")
+    else:
+        nombres = set()
+        for i, p in enumerate(en_curso, 1):
+            donde = f"`{ruta}` › `enCurso` {i}"
+            if not isinstance(p, dict):
+                errores.append(f"{donde} tiene que ser `{{ \"nombre\": …, \"tipo\": …, \"progreso\": …, "
+                               "\"actualizado\": aaaa-mm-dd }}`.")
+                continue
+            errores += _campos_desconocidos(donde, p, CAMPOS_EN_CURSO)
+            if (problema := error_de_texto(p.get("nombre"), LARGO_NOMBRE_EN_CURSO, 1)):
+                errores.append(f"{donde}: `nombre` {problema}.")
+            elif unicodedata.normalize("NFKC", p["nombre"]).casefold() in nombres:
+                errores.append(f"{donde}: `nombre` ya está en otro proyecto de la lista.")
+            else:
+                nombres.add(unicodedata.normalize("NFKC", p["nombre"]).casefold())
+            if p.get("tipo") not in TIPOS_FICHA:
+                errores.append(f"{donde}: `tipo` tiene que ser " + ", ".join(f"`{v}`" for v in TIPOS_FICHA) + ".")
+            if not _es_entero(p.get("progreso")) or not 0 <= p["progreso"] <= 100:
+                errores.append(f"{donde}: `progreso` tiene que ser un número entero de 0 a 100.")
+            if not _es_fecha(p.get("actualizado")):
+                errores.append(f"{donde}: `actualizado` tiene que ser una fecha aaaa-mm-dd.")
+            elif datetime.date.fromisoformat(p["actualizado"]) > hoy + datetime.timedelta(days=1):
+                errores.append(f"{donde}: `actualizado` ({p['actualizado']}) es una fecha futura.")
+
+    destacado = objeto.get("destacado")
+    if destacado is not None and not (isinstance(destacado, str) and ID_JUEGO.match(destacado)):
+        errores.append(f"`{ruta}`: `destacado` tiene que ser el id de un juego con parche de este canal, o null.")
     return errores
 
 
@@ -824,7 +1066,7 @@ NOMBRE_ROL = {0: "sin rol", 1: "Colaborador", 2: "Editor", 3: "Administrador", 4
 
 def comprobar_canales(cambios: list, rol_por_canal: dict, autor_id: int, es_dueno: bool, leer=None,
                       ids_duenos=frozenset(), cuenta_de=None, rol_externo=None, veto_general=None,
-                      nombre_parecido=None) -> list:
+                      nombre_parecido=None, paquetes_de_otros=None) -> list:
     """Motivos de rechazo de lo que la propuesta cambia en `canales/` (lista vacía = se acepta).
 
     `cambios` son `CambioCanal` (solo los de `canales/`). `rol_por_canal` = {canal: rol del autor en `main`} (1–4;
@@ -836,6 +1078,7 @@ def comprobar_canales(cambios: list, rol_por_canal: dict, autor_id: int, es_duen
     oficial): con él se sabe el rol real de a quién se veta, igual que lo calcula el robot para los permisos.
     `veto_general(id)` da el motivo si la cuenta está en la lista negra general (fase D) y `nombre_parecido(canal,
     nombre)` por qué el nombre de un canal se confunde con otro canal o con un nombre reservado.
+    `paquetes_de_otros` = {repositorio en minúsculas: @} de los `canal.json` de `main`: nadie declara el de otro canal.
     """
     leer = leer or (lambda ruta, lado: None)
     veto_general = veto_general or (lambda cuenta_id: None)
@@ -883,7 +1126,7 @@ def comprobar_canales(cambios: list, rol_por_canal: dict, autor_id: int, es_duen
         try:
             motivos += _comprobar_un_canal(canal, archivos, rol, autor_id, leer, frozenset(ids_duenos), cuenta_de,
                                            lambda cuenta_id, _c=canal: rol_externo(_c, cuenta_id), veto_general,
-                                           nombre_parecido)
+                                           nombre_parecido, paquetes_de_otros)
         except DemasiadasConsultas:
             motivos.append(f"La propuesta cambia demasiadas cuentas de @{canal} a la vez (el robot tendría que consultar "
                            f"más de {TOPE_CONSULTAS_DUENO if es_dueno else TOPE_CONSULTAS} a GitHub). Divídela en "
@@ -904,7 +1147,7 @@ def _leer(c: CambioCanal, lado: str, nombre: str):
 
 def _comprobar_un_canal(canal: str, archivos, rol: int, autor_id: int, leer, ids_duenos, cuenta_de,
                        rol_externo=lambda cuenta_id: 0, veto_general=lambda cuenta_id: None,
-                       nombre_parecido=None) -> list:
+                       nombre_parecido=None, paquetes_de_otros=None) -> list:
     motivos = []
     arroba = f"@{canal}"
     solo_aceptar = False
@@ -917,6 +1160,9 @@ def _comprobar_un_canal(canal: str, archivos, rol: int, autor_id: int, leer, ids
     for resto, c in archivos:
         if resto.startswith("parches/"):
             continue  # los parches del canal (fase B) los juzga sueltos.py, con el rol en el canal
+        if resto == "ficha.json":
+            motivos += _comprobar_ficha(canal, c, rol, leer)
+            continue
         if resto in ("canal.json", "miembros.json", "lista-negra.json"):
             try:
                 antes = _leer(c, "antes", resto)
@@ -934,6 +1180,10 @@ def _comprobar_un_canal(canal: str, archivos, rol: int, autor_id: int, leer, ids
             if c.despues is not None and c.tamano > TOPES[resto]:
                 motivos.append(f"`{c.ruta}` pesa más de {TOPES[resto] // 1024} KB.")
                 continue
+            if resto == "canal.json" and c.despues is not None and not uid_escrito_tal_cual(c.despues, despues):
+                # Para todos, también para el Dueño: sin esto, `permisos.uid_usado_en` no lo vería en el historial.
+                motivos.append(motivo_uid_con_escapes(c.ruta))
+                continue
             if c.antes is None or c.despues is None:
                 if rol < 5:
                     que = "Crear" if c.antes is None else "Borrar"
@@ -943,7 +1193,7 @@ def _comprobar_un_canal(canal: str, archivos, rol: int, autor_id: int, leer, ids
                 if c.despues is None:
                     continue
             if resto == "canal.json":
-                propios = _comprobar_canal_json(canal, c.ruta, antes, despues, rol, nombre_parecido)
+                propios = _comprobar_canal_json(canal, c.ruta, antes, despues, rol, nombre_parecido, paquetes_de_otros)
             elif resto == "miembros.json":
                 vetados, ilegibles = _vetados(canal, archivos, leer, rol)
                 motivos += ilegibles
@@ -983,7 +1233,36 @@ def _comprobar_un_canal(canal: str, archivos, rol: int, autor_id: int, leer, ids
 
         if rol < 5:
             motivos.append(f"`{c.ruta}`: en la carpeta de un canal solo van `canal.json`, `miembros.json`, "
-                           "`lista-negra.json` y su logo.")
+                           "`lista-negra.json`, `ficha.json` y su logo.")
+    return motivos
+
+
+def _comprobar_ficha(canal: str, c: CambioCanal, rol: int, leer) -> list:
+    """`ficha.json`: la cambia (y la crea o la borra) un Administrador del canal; tiene que valer entera, decir algo
+    distinto de lo que había y, si lleva `destacado`, ese juego tiene que tener parche de este canal tras la propuesta."""
+    if rol < ROL_FICHA:
+        return [f"`{c.ruta}`: la ficha pública la cambia un Administrador de @{canal} (tu rol: {NOMBRE_ROL[rol]})."]
+    if c.despues is None:
+        return []  # borrarla deja la ficha vacía: se puede
+    if c.tamano > TOPES["ficha.json"]:
+        return [f"`{c.ruta}` pesa más de {TOPES['ficha.json'] // 1024} KB."]
+    try:
+        despues = _leer(c, "despues", "ficha.json")
+    except JsonMalo as e:
+        return [str(e)]
+    motivos = validar_ficha(despues, c.ruta)
+    if motivos:
+        return motivos
+    destacado = despues.get("destacado")
+    if destacado is not None and leer(f"{CARPETA_CANALES}{canal}/parches/{destacado}.json", "despues") is None:
+        motivos.append(f"`{c.ruta}` › `destacado`: `{destacado}` no es un juego con parche de @{canal}.")
+    try:
+        antes = _leer(c, "antes", "ficha.json")
+    except JsonMalo:
+        antes = None  # la de `main` está rota: la nueva la arregla
+    if not motivos and rol < 5 and antes is not None and antes == despues:
+        motivos.append(f"`{c.ruta}`: no cambia nada de lo que dice (solo el formato o el orden). Cada publicación "
+                       "mueve `main` y obliga a rehacer las que están en curso: deja el archivo como estaba.")
     return motivos
 
 
@@ -997,8 +1276,12 @@ def _solo_orniz(canal, nombre):
     return PARECE_ORNIZ if canal != CANAL_OFICIAL and nombre_reservado(nombre) else None
 
 
-def _comprobar_canal_json(canal, ruta, antes, despues, rol, nombre_parecido=None) -> list:
+def _comprobar_canal_json(canal, ruta, antes, despues, rol, nombre_parecido=None, paquetes_de_otros=None) -> list:
     motivos = validar_canal(despues, canal, ruta)
+    if not motivos and isinstance(despues, dict):
+        motivos += [f"`{ruta}` › {m}" for m in repositorios_ajenos(
+            despues.get("paquetes", []), canal, paquetes_de_otros or {},
+            antes.get("paquetes", []) if isinstance(antes, dict) else [])]
     nombre_parecido = nombre_parecido or _solo_orniz
     if rol < 5 and isinstance(despues, dict) and isinstance(despues.get("nombre"), str) \
             and not (isinstance(antes, dict) and antes.get("nombre") == despues.get("nombre")) \

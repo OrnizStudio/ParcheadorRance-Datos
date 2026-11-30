@@ -31,6 +31,7 @@ Solo usa la biblioteca estándar de Python. Nunca ejecuta nada de la propuesta: 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import datetime
 import enum
 import fnmatch
@@ -49,6 +50,8 @@ import zipfile
 from dataclasses import dataclass, field
 
 import canales
+import cambio_arroba
+import version_equipo
 import listas
 import solicitudes
 import lector_app  # el catálogo tal como lo lee el parcheador
@@ -56,6 +59,9 @@ import particion
 import sueltos
 
 RUTA_CATALOGO = "catalogo/catalogo.json"
+RUTA_CANALES_MAIN = "catalogo/canales.json"
+# El tope de `catalogo/canales.json` (lo escribe `publicar`, que explica la cuenta; la app tiene el mismo): se lee con él.
+TOPE_CANALES_MAIN = 4 * 1024 * 1024
 # Lo más que puede ocupar el `grupo` de `programa/parcheador.json` que cambia un Administrador (JSON compacto).
 TOPE_GRUPO = 4096
 # Fase B: desde la migración, `catalogo.json` lo escribe el robot (trabajo `publicar`) a partir de los archivos sueltos.
@@ -66,8 +72,8 @@ CARPETA_JUEGOS = "catalogo/juegos/"
 TAMANO_MAXIMO_CATALOGO = 8 * 1024 * 1024  # el mismo tope que aplica el parcheador al descargarlo
 TAMANO_MAXIMO_IMAGEN = 5 * 1024 * 1024
 EXTENSIONES_IMAGEN = (".png", ".jpg", ".jpeg", ".webp")
-ID_VALIDO = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-HASH_VALIDO = re.compile(r"^blake3:[0-9a-f]{64}$")
+ID_VALIDO = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+HASH_VALIDO = re.compile(r"^blake3:[0-9a-f]{64}\Z")
 
 
 # ───────────────────────────────────────── Roles y permisos ─────────────────────────────────────────
@@ -136,16 +142,20 @@ RAIZ_LIBRE = ("juegos", "versionCatalogo")
 
 @dataclass(frozen=True)
 class Cambio:
-    """Un archivo que la propuesta añade (A), modifica (M) o borra (D)."""
+    """Un archivo que la propuesta añade (A), modifica (M) o borra (D). `sha_antes` y `sha_despues` son los SHA de su
+    blob en `main` y tras la propuesta, de `git diff --raw` (todo ceros o vacío si no existe en ese lado)."""
     ruta: str
     estado: str
     modo: str = "100644"
     tamano: int = 0
+    sha_antes: str = ""
+    sha_despues: str = ""
 
 
 def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_paquete=None, leer_archivo=None,
               ids_duenos=frozenset(), cuenta_de=None, rol_externo=None, leer_sueltos=None, hoy=None,
-              cuentas=(), creada_el=None, solicitudes_abiertas=None) -> list:
+              cuentas=(), creada_el=None, solicitudes_abiertas=None, cuerpo=None, listar_main=None,
+              ahora=None, listar_despues=None, altas=None, uid_usado=None) -> list:
     """Devuelve los motivos por los que la propuesta no se acepta (lista vacía = se acepta).
 
     `antes` y `despues` son el texto de `catalogo/catalogo.json` en `main` y tras aplicar la propuesta
@@ -159,7 +169,20 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
     `cuentas` son los ids de todas las cuentas que han tocado la propuesta: si una está en la lista negra general, no
     se acepta (fase D). Para las solicitudes (fase D, `solicitudes.py`): `creada_el(id)` da la fecha en que se creó una
     cuenta y `solicitudes_abiertas(etiqueta)` cuántas propuestas abiertas tiene el autor con esa etiqueta (sin esta).
+    `cuerpo` es el texto de la propuesta (la marca `<!-- canal: <c> -->` de un cambio en la ficha central) y
+    `listar_main(carpeta)` da {ruta: bytes} de los archivos de esa carpeta en `main` (`solicitudes/etiquetas/`).
+    `ahora` es el instante en UTC (por defecto, el de ahora; con `hoy` y sin `ahora`, el principio de ese día): con él
+    se mira si un @ que ha dejado un canal sigue bloqueado (24 h, `cambio_arroba`). `listar_despues(carpeta)` da todas
+    las rutas bajo `carpeta` tras la propuesta: con él, un cambio de @ ve cualquier archivo que se quede en la carpeta
+    vieja. `altas` son las de `main` (`cambio_arroba.Altas`, o una función sin argumentos que las da: solo se llama si
+    hacen falta): cuándo se añadió cada `canales/<@>/canal.json`, que es cuándo fue cada cambio de @. Sin ellas, un
+    cambio de @ cuenta como recién hecho (se bloquea de más, nunca de menos). `uid_usado(uid)` dice si ese `uid` ha
+    estado alguna vez en un `canal.json` de `main` (también de un canal que ya no existe): no se reutiliza.
     """
+    if ahora is None:
+        ahora = (datetime.datetime.combine(hoy, datetime.time(), datetime.timezone.utc) if hoy is not None
+                 else datetime.datetime.now(datetime.timezone.utc))
+    altas = _una_vez(altas)
     motivos = []
     if not cambios:
         return ["La propuesta no cambia ningún archivo."]
@@ -189,10 +212,35 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
         if not permisos.es_dueno:
             return [str(error)]
         bloqueados = {}
+    # Versión mínima del Modo equipo (docs/canales.md §8.1): nadie más que el Dueño edita con un parcheador viejo.
+    if not permisos.es_dueno:
+        programa = leer(particion.RUTA_PARCHEADOR, "antes")
+        if isinstance(programa, bytes):
+            programa = programa.decode("utf-8", "replace")
+        if viejo := version_equipo.motivo(programa, antes, cuerpo):
+            return [viejo]
+    # Cambio de @ (docs/canales.md §7.1): mueve la carpeta entera de un canal a otro @. Se juzga entero aquí.
+    movida = cambio_arroba.detectar(cambios)
+    if movida is None and (mezcla := cambio_arroba.movida_a_medias(cambios)) is not None:
+        # Para todos, también para el Dueño: quitar un canal y crear otro en la misma propuesta es mover un canal por
+        # otro camino (sin la versión mínima, sin las 24 h, sin el `uid` de siempre…). O es un cambio de @ con su
+        # forma exacta, que pasa todas sus reglas, o no pasa.
+        return [f"La propuesta quita el canal @{mezcla[0]} y crea @{mezcla[1]}: eso es cambiar el @ de un canal, y un "
+                "cambio de @ va solo, mueve la carpeta entera (todo lo de `canales/<viejo>/` a `canales/<nuevo>/`, sin "
+                "tocar nada más) y cumple sus reglas (hazlo desde el parcheador). Borrar un canal y crear otro "
+                "distinto van en propuestas aparte."]
+    if movida is not None:
+        # Para todos, también para el Dueño: hasta que la versión mínima del parcheador conozca los `uid`.
+        if (cerrado := cambio_arroba.motivo_de_version(leer(particion.RUTA_PARCHEADOR, "antes"))):
+            return [cerrado]
+        return _sin_repetidos(_comprobar_cambio_arroba(*movida, cambios, leer, leer_main, permisos, leer_sueltos,
+                                                       bloqueados, listar_main, ahora, listar_despues, altas))
     # Solicitudes (fase D): una propuesta que pide algo que el autor no puede hacer directamente. Se juzga entera aquí.
     if not permisos.es_dueno:
         try:
-            sol = solicitudes.clasificar([(c.ruta, c.estado) for c in cambios], lambda r: leer(r, "antes") is not None)
+            sol = solicitudes.clasificar([(c.ruta, c.estado) for c in cambios], *_lectores(leer, leer_sueltos), cuerpo,
+                                         leer_sueltos is not None and sueltos.migrado(leer_sueltos("antes")),
+                                         leer_antes=_lector_antes(leer, leer_sueltos))
         except ValueError as error:
             return [str(error)]
         if sol is not None:
@@ -200,8 +248,12 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
             if raros:
                 return [f"`{raros[0]}`: una solicitud solo lleva archivos normales (sin enlaces simbólicos, submódulos "
                         "ni permisos de ejecución)."]
+            if sol.tipo in solicitudes.DE_PROGRAMA:
+                return _sin_repetidos(_comprobar_programa(sol, cambios, leer, permisos, leer_sueltos, hoy, bloqueados,
+                                                          consultas, solicitudes_abiertas))
             return _sin_repetidos(_comprobar_solicitud(sol, leer, leer_main, permisos, cuenta_de, creada_el,
-                                                       solicitudes_abiertas, leer_sueltos, hoy, bloqueados))
+                                                       solicitudes_abiertas, leer_sueltos, hoy, bloqueados,
+                                                       listar_main, ahora, altas, uid_usado))
     if not permisos.es_dueno:
         for c in de_canales:
             arroba = canales.canal_de_la_ruta(c.ruta)[0]
@@ -238,7 +290,14 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
     motivos += _comprobar_tamanos(cambios, permisos)
 
     main_sueltos = leer_sueltos("antes") if leer_sueltos is not None else {}
-    info = _canales_de(main_sueltos)
+    dejados = _dejados(main_sueltos, altas, ahora)
+    info = _canales_de(main_sueltos, dejados)
+    # Las 24 h de un @ que un canal acaba de dejar valen para todos, también para el Dueño cuando crea un canal a
+    # mano (un cambio de @ y una solicitud de canal nuevo ya las miran por su lado): hasta entonces, nada se añade ni
+    # se cambia en su carpeta.
+    for arroba in sorted({canales.canal_de_la_ruta(c.ruta)[0] for c in de_canales if c.estado != "D"} & set(dejados)):
+        motivos.append(f"@{arroba} {_ocupado(arroba, {}, dejados)}. Vale para todos, también para el Dueño del "
+                       f"programa: hasta entonces no se crea nada en `canales/{arroba}/`.")
     try:
         reservados = listas.reservados(leer_main)
     except listas.ListaIlegible as error:
@@ -274,7 +333,8 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
             [canales.CambioCanal(c.ruta, c.estado, c.tamano, leer(c.ruta, "antes"),
                                  None if c.estado == "D" else leer(c.ruta, "despues")) for c in de_canales],
             {k: int(v) for k, v in permisos.por_canal.items()}, permisos.cuenta_id, permisos.es_dueno, leer,
-            ids_duenos, cuenta_de, rol_externo, veto_general, nombre_parecido)
+            ids_duenos, cuenta_de, rol_externo, veto_general, nombre_parecido, _paquetes_de(main_sueltos))
+        motivos += _uids_mal(de_canales, main_sueltos, leer, uid_usado)
     # La lista negra general y los nombres reservados: solo los cambia el Dueño, y con reglas que valen también para él.
     motivos += listas.comprobar_normas([(c.ruta, c.estado) for c in cambios], leer, frozenset(ids_duenos),
                                        frozenset(c for c, (_, verificado, _) in info.items() if verificado))
@@ -287,6 +347,10 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
     migrado = sueltos.migrado(main_sueltos)
     if migrado and toca_catalogo and not permisos.es_dueno:
         return [ACTUALIZA_EL_PARCHEADOR]
+    # Fase D: `catalogo/canales.json` lo escribe el robot con el catálogo (de él sale la lista blanca de la app).
+    if any(c.ruta == RUTA_CANALES_MAIN for c in cambios) and not permisos.es_dueno:
+        return [f"`{RUTA_CANALES_MAIN}` lo escribe el robot a partir de los `canal.json` de `main`: no se cambia a "
+                "mano. Cambia el `canal.json` de tu canal."]
     # El `grupo` del catálogo vive en `programa/parcheador.json` desde la migración, pero hasta la fase D (que lo pasa a
     # `canal.json`) lo sigue cambiando un Administrador desde Ajustes del canal, como antes. Solo `grupo`: el resto de
     # `programa/` es del Dueño.
@@ -310,7 +374,8 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
         prop_sueltos = leer_sueltos("despues")
         rol_por_canal = {k: int(v) for k, v in permisos.por_canal.items()}
         motivos += sueltos.comprobar([(c.ruta, c.estado) for c in de_sueltos], main_sueltos, prop_sueltos,
-                                     rol_por_canal, permisos.cuenta_id, permisos.es_dueno, hoy)
+                                     rol_por_canal, permisos.cuenta_id, permisos.es_dueno, hoy,
+                                     uids=canales.uids_de(main_sueltos))
         motivos += sueltos.comprobar_paquetes([(c.ruta, c.estado) for c in de_sueltos], main_sueltos, prop_sueltos,
                                               sueltos.paquetes_de_los_canales(main_sueltos), permisos.es_dueno)
         del_canal_huellas = _huellas_del_canal(leer_archivo, canal)
@@ -401,12 +466,366 @@ def _comprobar_tamanos(cambios, permisos: Permisos) -> list:
     return motivos
 
 
-def _comprobar_solicitud(sol, leer, leer_main, permisos: Permisos, cuenta_de, creada_el, solicitudes_abiertas,
-                         leer_sueltos, hoy, bloqueados) -> list:
+def _rol_en(permisos: Permisos, canal: str) -> int:
+    """El rol del autor en el canal (en el oficial cuenta también el de la fase A, `rol_global`)."""
+    rol = permisos.por_canal.get(canal, Rol.NINGUNO)
+    if canal == canales.CANAL_OFICIAL and permisos.rol_global < Rol.DUENO:
+        rol = max(rol, permisos.rol_global)
+    return int(rol)
+
+
+def _lectores(leer, leer_sueltos):
+    """(existe_en_main(ruta), leer_despues(ruta)) para `solicitudes.clasificar`: lo de `juegos/` sale de los archivos
+    sueltos (ya leídos de una vez); lo demás, de `leer`."""
+    def lado(ruta, cual):
+        if sueltos.de_los_sueltos(ruta) and leer_sueltos is not None:
+            return leer_sueltos(cual).get(ruta)
+        return leer(ruta, cual) if leer is not None else None
+    return (lambda ruta: lado(ruta, "antes") is not None), (lambda ruta: lado(ruta, "despues"))
+
+
+def _lector_antes(leer, leer_sueltos):
+    """`leer_antes(ruta)` de `main` para `solicitudes.clasificar` (lo de `juegos/`, de los archivos sueltos)."""
+    def antes(ruta):
+        if sueltos.de_los_sueltos(ruta) and leer_sueltos is not None:
+            return leer_sueltos("antes").get(ruta)
+        return leer(ruta, "antes") if leer is not None else None
+    return antes
+
+
+def solicitud_de(cambios, leer_archivo, leer_sueltos, cuerpo=None):
+    """La solicitud que es la propuesta (con `directa` si es de un canal verificado en `main`), o None."""
+    try:
+        sol = solicitudes.clasificar([(c.ruta, c.estado) for c in cambios], *_lectores(leer_archivo, leer_sueltos),
+                                     cuerpo, leer_sueltos is not None and sueltos.migrado(leer_sueltos("antes")),
+                                     leer_antes=_lector_antes(leer_archivo, leer_sueltos))
+    except ValueError:
+        return None
+    if sol is not None and sol.tipo in solicitudes.DE_PROGRAMA:
+        info = _canales_de(leer_sueltos("antes") if leer_sueltos is not None else {})
+        uids = canales.uids_de(leer_sueltos("antes") if leer_sueltos is not None else {})
+        sol = dataclasses.replace(sol, directa=sol.canal in info and info[sol.canal][1],
+                                  uid=uids.get(sol.canal, ""))
+    return sol
+
+
+def _ids_de_tienda(juego) -> set:
+    """{("steamAppId", "n"), ("gogId", "n")} de la `deteccion` de un juego (lo que se pueda leer). Un número escrito de
+    otra forma es el mismo id: `123`, `"0123"`, `"+123"`, `" 123 "` y `123.0` dan `"123"`."""
+    deteccion = juego.get("deteccion") if isinstance(juego, dict) else None
+    ids = set()
+    for clave in ("steamAppId", "gogId"):
+        valor = deteccion.get(clave) if isinstance(deteccion, dict) else None
+        if isinstance(valor, bool) or valor is None:
+            continue
+        if isinstance(valor, float):
+            if not valor.is_integer():
+                continue
+            valor = int(valor)
+        if isinstance(valor, str):
+            texto = valor.strip()
+            try:
+                valor = int(texto, 10)
+            except ValueError:
+                if texto:
+                    ids.add((clave, texto.casefold()))
+                continue
+        if isinstance(valor, int) and valor != 0:
+            ids.add((clave, str(valor)))
+    return ids
+
+
+def _comprobar_programa(sol, cambios, leer, permisos: Permisos, leer_sueltos, hoy, bloqueados, consultas,
+                        solicitudes_abiertas) -> list:
+    """Juego nuevo, edición nueva o cambio en la ficha central desde un canal (fase D3b, `solicitudes.py`)."""
     hoy = hoy or datetime.datetime.now(datetime.timezone.utc).date()
+    c, jid = sol.canal, sol.clave
+    if not c:
+        return [f"`juegos/{jid}/juego.json`: un juego nuevo lleva `alta` con el canal que lo da de alta. Hazlo desde "
+                "el parcheador."]
+    if c in bloqueados:
+        return [f"@{c} está bloqueado por el Dueño del programa ({bloqueados[c]})."]
+    if permisos.cuenta_id is None:
+        return ["Una solicitud la abre y la sube una sola cuenta: abre una propuesta nueva desde la tuya."]
     main_sueltos = leer_sueltos("antes") if leer_sueltos is not None else {}
+    prop_sueltos = leer_sueltos("despues") if leer_sueltos is not None else {}
+    if not sueltos.migrado(main_sueltos):
+        return [f"`juegos/{jid}/`: el catálogo aún está en `{RUTA_CATALOGO}`; los archivos sueltos los crea la "
+                "migración, que hace el Dueño del programa."]
+    info = _canales_de(main_sueltos)
+    if c not in info:
+        return [f"@{c} no existe en `main`."]
+    if sueltos._estado_canal(main_sueltos, c) != "activo":
+        return [f"@{c} no está activo: no da de alta juegos ni cambia fichas."]
+    rol = _rol_en(permisos, c)
+    que = {"juego": "Dar de alta un juego", "edicion": "Dar de alta una edición",
+           "central": "Cambiar la ficha central de un juego"}[sol.tipo]
+    if rol < Rol.ADMINISTRADOR:
+        return [f"{que} lo pide un Administrador o un Propietario del canal, y en @{c} no lo eres."]
+    if sol.tipo == "central" and f"canales/{c}/parches/{jid}.json" not in main_sueltos:
+        return [f"@{c} no tiene parche de «{jid}»: la ficha central de un juego la cambia un canal que lo publica "
+                "(añade antes su parche)."]
+    if sol.tipo == "edicion" and f"canales/{c}/parches/{jid}.json" not in main_sueltos:
+        return [f"@{c} no tiene parche de «{jid}»: una edición nueva la pide un canal que publica el juego "
+                "(añade antes su parche)."]
+    motivos = []
+    if not info[c][1]:  # verificado en `main`: directo, sin tope
+        abiertas = sum((solicitudes_abiertas or (lambda etiqueta: 0))(solicitudes.PREFIJO_ETIQUETA + t)
+                       for t in solicitudes.DE_PROGRAMA)
+        if abiertas >= solicitudes.TOPE_ABIERTAS:
+            motivos.append(f"Ya tienes {solicitudes.TOPE_ABIERTAS} solicitudes de juegos, ediciones o fichas abiertas: "
+                           "espera a que el Dueño del programa las resuelva o retira alguna.")
+    motivos += solicitudes.errores_de_textos([(cambio.ruta, cambio.estado) for cambio in cambios],
+                                             main_sueltos.get, prop_sueltos.get)
+    for cambio in cambios:
+        if cambio.ruta.startswith(solicitudes.CARPETA_IMAGENES):
+            if (problema := solicitudes.error_de_ruta_de_imagen(cambio.ruta)):
+                motivos.append(problema)
+            elif cambio.tamano > TAMANO_MAXIMO_IMAGEN:
+                motivos.append(f"`{cambio.ruta}`: la imagen pesa {cambio.tamano / 1048576:.1f} MB y el máximo son 5 MB.")
+    de_sueltos = [(cambio.ruta, cambio.estado) for cambio in cambios if sueltos.de_los_sueltos(cambio.ruta)]
+    motivos += sueltos.comprobar(de_sueltos, main_sueltos, prop_sueltos, {c: rol}, permisos.cuenta_id, False, hoy,
+                                 uids=canales.uids_de(main_sueltos))
+    huellas_canal = _huellas_del_canal(leer, c)
+
+    def vetada(_canal, huella):
+        if huella in huellas_canal:
+            return f"de @{c}: {huellas_canal[huella]}"
+        try:
+            general = consultas.huella(huella)
+        except listas.ListaIlegible as error:
+            return f"no se ha podido comprobar en la lista negra: {error}"
+        return f"del programa: {general}" if general else None
+    motivos += sueltos.comprobar_huellas(de_sueltos, main_sueltos, prop_sueltos, vetada, False)
+    if motivos:
+        return motivos
+    # Un juego que ya está con otro id: con el mismo id de Steam o de GOG, no (docs/canales.md §7.3). También si una
+    # ficha central o una edición nueva cambian la `deteccion` del juego (solo cuentan los ids que añaden).
+    ruta_juego = f"juegos/{jid}/juego.json"
+
+    def leido(archivos):
+        try:
+            return lector_app.leer(archivos[ruta_juego])
+        except (lector_app.JsonIlegible, KeyError):
+            return None
+    mios = _ids_de_tienda(leido(prop_sueltos))
+    if sol.tipo != "juego":
+        mios -= _ids_de_tienda(leido(main_sueltos))
+    if mios:
+        for ruta, datos in sorted(main_sueltos.items()):
+            tipo = sueltos.tipo_de_ruta(ruta)
+            if not tipo or tipo[0] != "juego" or tipo[1] == jid:
+                continue
+            try:
+                otro = lector_app.leer(datos)
+            except lector_app.JsonIlegible:
+                continue
+            if mios & _ids_de_tienda(otro):
+                titulo = otro.get("titulo") if isinstance(otro.get("titulo"), str) else tipo[1]
+                motivos.append(f"`juegos/{jid}/juego.json`: «{titulo}» (`{tipo[1]}`) ya está con el mismo id de "
+                               "Steam o de GOG. Usa ese juego: añade tu parche o pide su edición.")
+                break
+    # Lo que la app tiene que poder leer: los errores nuevos del catálogo con todos los juegos (los que ya tenía
+    # `main` no son de esta propuesta).
+    try:
+        particion.juntar(main_sueltos, 1)
+    except particion.ErrorParticion as error:
+        return motivos + [f"Los archivos del catálogo que hay en `main` no se pueden juntar ({error}). Hasta que lo "
+                          f"arregle {lector_app.QUIEN_RESCATA}, solo él puede cambiar el catálogo."]
+    try:
+        cat_antes, cat_despues = sueltos.catalogos_para_reglas(main_sueltos, prop_sueltos, c)
+    except particion.ErrorParticion as error:
+        return motivos + [f"Con esta propuesta el catálogo no se puede juntar: {error}"]
+    _, de_antes = validar_catalogo(particion.texto_json(cat_antes), None)
+    leido, de_despues = validar_catalogo(particion.texto_json(cat_despues), cat_antes)
+    motivos += [e for e in de_despues if e not in set(de_antes)]
+    if leido is not None:
+        motivos += comprobar_largos(cat_antes, leido)
+    return motivos
+
+
+def _una_vez(altas):
+    """`altas` (un `cambio_arroba.Altas`, una función que las da, o None) como función que las calcula una sola vez."""
+    if not callable(altas):
+        return lambda: altas
+    guardado = []
+
+    def dar():
+        if not guardado:
+            guardado.append(altas())
+        return guardado[0]
+    return dar
+
+
+def _dejados(main_sueltos: dict, altas, ahora) -> dict:
+    """{@: hasta cuándo} de los @ dejados hace menos de 24 h (`cambio_arroba.bloqueados_por_cambio`). Las altas (que
+    salen del historial de git) solo se piden si algún canal de `main` ha cambiado de @ alguna vez."""
+    if not any(b"idAnteriores" in datos for ruta, datos in main_sueltos.items()
+               if ruta.startswith(canales.CARPETA_CANALES) and ruta.endswith("/canal.json")):
+        return {}
+    return cambio_arroba.bloqueados_por_cambio(main_sueltos, altas(), ahora)
+
+
+def _uids_mal(de_canales, main_sueltos: dict, leer, uid_usado=None) -> list:
+    """Las reglas del `uid` que valen para todos, también para el Dueño, en cualquier propuesta que añada o cambie un
+    `canal.json` (un cambio de @ con su forma se juzga aparte, en `cambio_arroba`):
+
+    - el `uid` de un canal que existe no cambia (escribir el que ya tenía, su @ en uno de antes de los uid, sí vale);
+    - un canal nuevo lleva un `uid` nuevo (`c-…`) que no es de otro canal ni lo ha sido nunca (`uid_usado`): así no se
+      mueve un canal en dos pasos (borrarlo y crearlo en otro @ con su `uid`);
+    - tras la propuesta, ningún canal tiene el `uid` de otro.
+
+    Dos cosas que por eso no tienen arreglo, tampoco para el Dueño, sin cambiar la identidad del canal (a propósito: no
+    hay vía para ello):
+
+    - **deshacer el borrado de un canal**: volver a crear `canales/<@>/canal.json` es crear un canal nuevo, y su `uid`
+      de antes ya está usado (`uid_usado`); tiene que llevar uno sin estrenar, así que para la app es otro canal (y
+      `catalogo/canales.json` lo publica con `arrobaReusada`);
+    - **arreglar un `canal.json` ilegible de un canal con `uid` nuevo (`c-…`)**: de un `canal.json` que no se puede
+      leer no se sabe el `uid`, y cuenta su @ (`canales.uid_de`); el arreglo solo se acepta sin `uid` o con `uid` = su
+      @, no con el `c-…` que tenía. El canal sigue, pero con otra identidad (su @) para la app y para lo que le
+      apuntaba por `uid` (solicitudes, altas de juegos). Mientras está ilegible no sale en `catalogo/canales.json`,
+      que lleva `anterioresIncompletos`."""
+    tocados = {}
+    for c in de_canales:
+        partes = c.ruta.split("/")
+        if len(partes) == 3 and partes[2] == "canal.json":
+            tocados[partes[1]] = c
+    if not any(c.estado != "D" for c in tocados.values()):
+        return []
+    de_main = canales.uids_de(main_sueltos)
+    uids = {arroba: uid for arroba, uid in de_main.items() if arroba not in tocados}
+    motivos = []
+    for arroba, c in sorted(tocados.items()):
+        if c.estado == "D":
+            continue
+        despues = _objeto_json(leer(c.ruta, "despues"))
+        uid = canales.uid_de(arroba, despues)
+        antes = leer(c.ruta, "antes")
+        if antes is not None or arroba in de_main:
+            anterior = canales.uid_de(arroba, _objeto_json(antes)) if antes is not None else de_main[arroba]
+            if uid != anterior:
+                motivos.append(f"`{c.ruta}` › `uid`: tiene que seguir siendo `{anterior}`. El `uid` de un canal no "
+                               "cambia nunca: no lo cambia nadie, tampoco el Dueño del programa.")
+                uid = anterior
+        elif (problema := solicitudes.error_de_uid_nuevo(despues.get("uid") if isinstance(despues, dict) else None,
+                                                         de_main, uid_usado)):
+            motivos.append(f"`{c.ruta}` › `uid`: {problema}")
+            uids[arroba] = uid
+            continue
+        otro = next((a for a, u in uids.items() if u == uid), None)
+        if otro is not None:
+            motivos.append(f"`{c.ruta}` › `uid`: `{uid}` ya es el `uid` de @{otro}. Cada canal tiene el suyo, que no se "
+                           "repite ni se reutiliza.")
+        uids[arroba] = uid
+    return motivos
+
+
+def _comprobar_cambio_arroba(viejo, nuevo, cambios, leer, leer_main, permisos: Permisos, leer_sueltos,
+                             bloqueados, listar_main=None, ahora=None, listar_despues=None, altas=None) -> list:
+    ahora = ahora or datetime.datetime.now(datetime.timezone.utc)
+    altas = altas or (lambda: None)
+    raros = [c.ruta for c in cambios if c.estado != "D" and c.modo != "100644"]
+    if raros:
+        return [f"`{raros[0]}`: en `canales/` solo valen archivos normales (sin enlaces simbólicos, submódulos ni "
+                "permisos de ejecución)."]
+    main_sueltos = leer_sueltos("antes") if leer_sueltos is not None else {}
+    despues_sueltos = leer_sueltos("despues") if leer_sueltos is not None else {}
+    dejados = _dejados(main_sueltos, altas, ahora)
+    info = _canales_de(main_sueltos, dejados)
+    try:
+        reservados = listas.reservados(leer_main)
+    except listas.ListaIlegible as error:
+        if not permisos.es_dueno:
+            return [str(error)]
+        reservados = list(canales.RESERVADOS)
+    existentes, verificados = {}, set()
+    for otro, (nombre, verificado, anteriores) in info.items():
+        # Su propio @ y su nombre no cuentan (el nombre no cambia); sus @ de antes, como los de los demás, solo
+        # mientras siguen bloqueados (24 h).
+        for texto in (anteriores if otro == viejo else (otro, nombre, *anteriores)):
+            if (e := canales.esqueleto(texto)):
+                existentes.setdefault(e, f"@{otro} ({nombre})")
+                if verificado:
+                    verificados.add(e)
+    for bloqueado in bloqueados:
+        if (e := canales.esqueleto(bloqueado)):
+            existentes.setdefault(e, f"@{bloqueado}")
+
+    def existe(arroba):
+        return _ocupado(arroba, info, dejados)
+
+    def solicitud_abierta(arroba, uid):
+        # Las suyas: las que llevan su `uid` (una de antes de los uid no lo lleva, y es del canal cuyo uid es ese @).
+        datos = leer_main(f"solicitudes/verificacion/{arroba}.json")
+        if datos is not None and solicitudes.uid_de_solicitud(_objeto_json(datos)) in (uid, None) \
+                and not _resuelta(datos):
+            return "la verificación"
+        for ruta, datos in (listar_main or (lambda carpeta: {}))(solicitudes.CARPETA_ETIQUETAS).items():
+            objeto = _objeto_json(datos)
+            if isinstance(objeto, dict) and solicitudes.uid_de_solicitud(objeto) == uid and not _resuelta(datos):
+                return f"la etiqueta de `{ruta}`"
+        return None
+
+    # El último cambio de un canal se mira con su carpeta de `main`: las altas solo hacen falta si ya ha cambiado.
+    antes = _objeto_json(main_sueltos.get(f"canales/{viejo}/canal.json") or leer_main(f"canales/{viejo}/canal.json"))
+    return cambio_arroba.comprobar(
+        viejo, nuevo, cambios, leer, despues_sueltos, autor_id=permisos.cuenta_id,
+        rol=int(permisos.por_canal.get(viejo, Rol.NINGUNO)), es_dueno=permisos.es_dueno, ahora=ahora,
+        altas=altas() if cambio_arroba.anteriores(antes) else None, existe=existe,
+        parecido=lambda texto: listas.parecido(texto, reservados, existentes, verificados), bloqueados=bloqueados,
+        solicitud_abierta=solicitud_abierta, listar_despues=listar_despues)
+
+
+def _ocupado(arroba, info, dejados):
+    """None si el @ está libre; si no, por qué (para «@x …»)."""
+    if arroba in info:
+        return "ya es el @ de un canal"
+    if arroba in dejados:
+        return (f"lo acaba de dejar otro canal: queda bloqueado {cambio_arroba.HORAS_BLOQUEO} horas, hasta el "
+                f"{cambio_arroba.texto_hora(dejados[arroba]).replace('T', ' a las ').replace('Z', ' (UTC)')}")
+    return None
+
+
+def _objeto_json(datos):
+    try:
+        return json.loads(datos)
+    except (ValueError, RecursionError, TypeError):
+        return None
+
+
+def _resuelta(datos) -> bool:
+    """Una solicitud de `solicitudes/` ya resuelta por el Dueño (lleva `estado`, `respuesta` o `resuelta`). Una que no
+    se puede leer cuenta como sin resolver."""
+    objeto = _objeto_json(datos)
+    return isinstance(objeto, dict) and any(k in objeto for k in ("estado", "respuesta", "resuelta"))
+
+
+def _comprobar_solicitud(sol, leer, leer_main, permisos: Permisos, cuenta_de, creada_el, solicitudes_abiertas,
+                         leer_sueltos, hoy, bloqueados, listar_main=None, ahora=None, altas=None,
+                         uid_usado=None) -> list:
+    ahora = ahora or datetime.datetime.now(datetime.timezone.utc)
+    hoy = hoy or ahora.date()
+    altas = altas or (lambda: None)
+    main_sueltos = leer_sueltos("antes") if leer_sueltos is not None else {}
+    uids = canales.uids_de(main_sueltos)
     if sol.canal in bloqueados:
         return [f"@{sol.canal} está bloqueado por el Dueño del programa ({bloqueados[sol.canal]})."]
+    if sol.tipo == "etiqueta":
+        try:
+            reservados = listas.reservados(leer_main)
+        except listas.ListaIlegible as error:
+            return [str(error)]
+
+        def parecido_reservado(nombre):
+            # Como en los canales, pero solo frente a los reservados (las etiquetas no se comparan con los canales). Un
+            # nombre que no se puede comparar (todo en otro alfabeto: «百合») no se parece a ninguno latino.
+            problema = listas.parecido(nombre, reservados, {}, set())
+            return None if problema == canales.NO_COMPARABLE else problema
+        return solicitudes.comprobar_etiqueta(
+            sol, leer, permisos.cuenta_id, _rol_en(permisos, sol.canal), hoy,
+            (listar_main or (lambda carpeta: {}))(solicitudes.CARPETA_ETIQUETAS), leer_main(particion.RUTA_ETIQUETAS),
+            parecido_reservado, uid=uids.get(sol.canal))
     if sol.tipo == "verificacion":
         consultas = listas.Consultas(leer_main, hoy)  # un canal con muchos paquetes: cada trozo, una vez
 
@@ -417,8 +836,9 @@ def _comprobar_solicitud(sol, leer, leer_main, permisos: Permisos, cuenta_de, cr
                 return True
         return solicitudes.comprobar_verificacion(sol, leer, permisos.cuenta_id,
                                                   int(permisos.por_canal.get(sol.canal, Rol.NINGUNO)), hoy,
-                                                  main_sueltos, vetada)
-    info = _canales_de(main_sueltos)
+                                                  main_sueltos, vetada, uid=uids.get(sol.canal))
+    dejados = _dejados(main_sueltos, altas, ahora)
+    info = _canales_de(main_sueltos, dejados)
     try:
         reservados = listas.reservados(leer_main)
     except listas.ListaIlegible as error:
@@ -433,17 +853,20 @@ def _comprobar_solicitud(sol, leer, leer_main, permisos: Permisos, cuenta_de, cr
     for bloqueado in bloqueados:
         if (e := canales.esqueleto(bloqueado)):
             existentes.setdefault(e, f"@{bloqueado}")
-    if sol.canal in info or any(sol.canal in anteriores for _, _, anteriores in info.values()):
-        return [f"@{sol.canal} ya existe o ya existió."]
+    if (ocupado := _ocupado(sol.canal, info, dejados)):
+        return [f"@{sol.canal} {ocupado}."]
     return solicitudes.comprobar_canal_nuevo(
         sol, leer, permisos.cuenta_id, cuenta_de or (lambda cuenta_id: None), creada_el or (lambda cuenta_id: None),
         hoy, solicitudes.version_de_normas(leer_main(solicitudes.RUTA_NORMAS)),
         lambda texto: listas.parecido(texto, reservados, existentes, verificados),
-        lambda: (solicitudes_abiertas or (lambda etiqueta: 0))(sol.etiqueta))
+        lambda: (solicitudes_abiertas or (lambda etiqueta: 0))(sol.etiqueta), _paquetes_de(main_sueltos),
+        uids=uids, uid_usado=uid_usado)
 
 
-def _canales_de(archivos_main: dict) -> dict:
-    """{@: (nombre, verificado, [@ anteriores])} de los `canal.json` de `main` (los ilegibles, con lo que se pueda)."""
+def _canales_de(archivos_main: dict, dejados=None) -> dict:
+    """{@: (nombre, verificado, [@ anteriores])} de los `canal.json` de `main` (los ilegibles, con lo que se pueda).
+    Con `dejados` ({@: hasta cuándo}, `cambio_arroba.bloqueados_por_cambio`), los @ anteriores son solo los que siguen
+    bloqueados: pasadas las 24 h, un @ dejado ya no se compara con nada (está libre)."""
     resultado = {}
     for ruta, datos in archivos_main.items():
         partes = ruta.split("/")
@@ -455,10 +878,29 @@ def _canales_de(archivos_main: dict) -> dict:
             canal = None
         canal = canal if isinstance(canal, dict) else {}
         verificacion = canal.get("verificacion")
-        anteriores = [a.get("id") for a in canal.get("idAnteriores") or [] if isinstance(a, dict)
-                      and isinstance(a.get("id"), str)]
+        filas = canal.get("idAnteriores")
+        anteriores = [a.get("id") for a in (filas if isinstance(filas, list) else []) if isinstance(a, dict)
+                      and isinstance(a.get("id"), str) and (dejados is None or a.get("id") in dejados)]
         resultado[partes[1]] = (canal.get("nombre") if isinstance(canal.get("nombre"), str) else partes[1],
                                 isinstance(verificacion, dict) and verificacion.get("verificado") is True, anteriores)
+    return resultado
+
+
+def _paquetes_de(archivos_main: dict) -> dict:
+    """{repositorio en minúsculas: @} de los `paquetes` de los `canal.json` de `main` (los ilegibles no cuentan)."""
+    resultado = {}
+    for ruta, datos in archivos_main.items():
+        partes = ruta.split("/")
+        if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json":
+            continue
+        try:
+            canal = json.loads(datos)
+        except (ValueError, RecursionError):
+            continue
+        paquetes = canal.get("paquetes") if isinstance(canal, dict) else None
+        for p in paquetes if isinstance(paquetes, list) else []:
+            if isinstance(p, str):
+                resultado.setdefault(p.casefold(), partes[1])
     return resultado
 
 
@@ -685,7 +1127,7 @@ def regex_ignorar(patron: str):
             continue
         partes.append("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c))
         i += 1
-    return re.compile("".join(partes) + "$", re.IGNORECASE)
+    return re.compile("".join(partes) + r"\Z", re.IGNORECASE)
 
 
 def error_de_patron(patron):
@@ -1165,9 +1607,8 @@ def _comprobar_archivos(cambios, juegos_antes, permisos: Permisos) -> list:
             motivos.append(f"`{c.ruta}`: las imágenes de un juego las cambian los Editores y los "
                            f"Administradores (tu rol en `{juego}`: {rol.nombre}).")
         elif c.estado != "D":
-            if not c.ruta.lower().endswith(EXTENSIONES_IMAGEN):
-                motivos.append(f"`{c.ruta}`: en la carpeta de un juego solo van imágenes "
-                               f"({', '.join(EXTENSIONES_IMAGEN)}).")
+            if (problema := solicitudes.error_de_ruta_de_imagen(c.ruta)):
+                motivos.append(problema)
             elif c.tamano > TAMANO_MAXIMO_IMAGEN:
                 motivos.append(f"`{c.ruta}`: la imagen pesa {c.tamano / 1048576:.1f} MB y el máximo son 5 MB.")
     return _sin_repetidos(motivos)
@@ -1491,6 +1932,103 @@ def git(*argumentos, comprobar_salida=True) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *argumentos], capture_output=True, check=comprobar_salida)
 
 
+def altas_de_canales(revision: str):
+    """Las `cambio_arroba.Altas` de `revision`: cada vez que se ha añadido un `canales/<@>/canal.json` en la línea
+    principal de `main` (primer padre: lo que se fusionó, con la hora de la fusión, no los commits de las ramas).
+
+    None si la copia no tiene el historial entero (un clon superficial) o git falla: sin historial no se sabe cuándo
+    fue ningún cambio, y quien las usa cuenta entonces cada cambio de @ como recién hecho."""
+    try:
+        if git("rev-parse", "--is-shallow-repository").stdout.decode().strip() != "false":
+            return None
+        salida = git("log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--diff-filter=A",
+                     "--name-only", "--reverse", "-z", "--format=%x01%ct", revision, "--",
+                     ":(glob)canales/*/canal.json").stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    sucesos = []
+    for commit in salida.split("\x01")[1:]:
+        segundos, *rutas = commit.replace("\n", "\x00").split("\x00")
+        if not segundos.isdigit():
+            return None
+        instante = datetime.datetime.fromtimestamp(int(segundos), datetime.timezone.utc)
+        for ruta in rutas:
+            partes = ruta.split("/")
+            if len(partes) == 3 and partes[0] == "canales" and partes[2] == "canal.json":
+                sucesos.append((partes[1], instante))
+    return cambio_arroba.Altas(sucesos)
+
+
+# Commits y archivos del historial que se abren, como mucho, para ver si un `uid` ya se usó. Solo se abren los que
+# cambian una línea con ese texto (`git log -G`): en un historial normal son uno o dos. Con más que esto, cuenta como usado.
+TOPE_CANDIDATOS_UID = 500
+
+
+def uid_usado_en(revision: str, uid: str) -> bool:
+    """¿Ha sido ese `uid` alguna vez el `uid` de un `canal.json` del historial de `revision`? (También el de un canal
+    que ya no existe: un `uid` no se reutiliza.)
+
+    Cuenta el campo `uid` del `canal.json` leído, no el texto: un `uid` citado en la descripción de otro canal no lo
+    gasta. Para no abrir todo el historial, `git log -G` da los commits con ese texto en alguna línea que cambia de algún
+    `canal.json` (los únicos donde el campo puede aparecer o desaparecer), y solo de esos se leen el archivo y el de
+    sus padres, de una vez (`git cat-file --batch`). Si git falla, la copia no tiene el historial entero, hay
+    demasiados candidatos o uno de esos `canal.json` no se puede leer, cuenta como usado: mejor pedir otro que repetir
+    uno.
+
+    El texto vale porque el robot exige que el `uid` de todo `canal.json` que se añade o se cambia vaya escrito tal
+    cual, sin escapes JSON (`canales.uid_escrito_tal_cual`): así `-G<uid>` siempre lo encuentra."""
+    if not isinstance(uid, str) or not canales.UID_NUEVO.match(uid):
+        return True
+    try:
+        if git("rev-parse", "--is-shallow-repository").stdout.decode().strip() != "false":
+            return True
+        salida = git("log", "-m", "--no-renames", "--name-only", "-z", "--format=%x01%H", "-G", uid, revision, "--",
+                     ":(glob)canales/*/canal.json").stdout.decode("utf-8", "replace")
+        objetos = []
+        for commit in salida.split("\x01")[1:]:
+            sha, *rutas = commit.replace("\n", "\x00").split("\x00")
+            if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+                return True
+            for ruta in dict.fromkeys(r for r in rutas if r):
+                partes = ruta.split("/")
+                if len(partes) != 3 or partes[0] != "canales" or partes[2] != "canal.json" \
+                        or not canales.RUTA_SEGURA.match(ruta):
+                    return True
+                # El archivo en ese commit y en sus padres (hasta 8: más es rarísimo, y entonces cuenta como usado).
+                objetos += [f"{sha}:{ruta}"] + [f"{sha}^{n}:{ruta}" for n in range(1, 9)]
+                if git("rev-parse", "--verify", "--quiet", f"{sha}^9", comprobar_salida=False).returncode == 0:
+                    return True
+            if len(objetos) > TOPE_CANDIDATOS_UID * 9:
+                return True
+        if not objetos:
+            return False
+        lote = subprocess.run(["git", "cat-file", "--batch"], input=("\n".join(objetos) + "\n").encode(),
+                              capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return True
+    i, texto = 0, uid.encode()
+    while i < len(lote):
+        fin = lote.find(b"\n", i)
+        if fin < 0:
+            return True
+        cabecera = lote[i:fin].split(b" ")
+        i = fin + 1
+        if cabecera[-1] in (b"missing", b"ambiguous"):
+            continue  # no existe en ese commit (o ese padre no existe)
+        if len(cabecera) != 3 or not cabecera[2].isdigit():
+            return True
+        datos = lote[i:i + int(cabecera[2])]
+        i += int(cabecera[2]) + 1
+        if cabecera[1] != b"blob":
+            return True
+        if texto not in datos:
+            continue
+        objeto = _objeto_json(datos)
+        if not isinstance(objeto, dict) or objeto.get("uid") == uid:
+            return True
+    return False
+
+
 def traer(numero: int, cabeza: str) -> str:
     """Trae el `main` de ahora mismo y la propuesta, y fija ese `main` (su commit): las reglas (`normas/`, los
     miembros de `canales/`) y la comparación salen del mismo commit, nunca de la copia con la que arrancó el robot."""
@@ -1504,7 +2042,8 @@ def traer(numero: int, cabeza: str) -> str:
 def leer_propuesta(base: str, cabeza: str):
     """Une la propuesta con `base` (el commit de `main` traído por `traer`, sin ejecutar nada) y devuelve lo que cambia.
 
-    Devuelve (cambios, catálogo antes, catálogo después, leer_archivo) o None si hay conflicto con `main`.
+    Devuelve (cambios, catálogo antes, catálogo después, leer_archivo, leer_sueltos, listar_despues) o None si hay
+    conflicto con `main`. Cada cambio lleva los SHA de su blob a los dos lados (`git diff --raw`).
     """
     union = git("merge-tree", "--write-tree", base, cabeza, comprobar_salida=False)
     if union.returncode != 0:
@@ -1515,12 +2054,12 @@ def leer_propuesta(base: str, cabeza: str):
     bruto = git("diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, arbol).stdout.decode()
     partes = bruto.split("\0")
     for i in range(0, len(partes) - 1, 2):
-        _, modo_nuevo, _, _, estado = partes[i].lstrip(":").split(" ")
+        _, modo_nuevo, sha_antes, sha_despues, estado = partes[i].lstrip(":").split(" ")
         ruta = partes[i + 1]
         tamano = 0
         if estado != "D":
             tamano = int(git("cat-file", "-s", f"{arbol}:{ruta}").stdout.decode().strip())
-        cambios.append(Cambio(ruta, estado[0], modo_nuevo, tamano))
+        cambios.append(Cambio(ruta, estado[0], modo_nuevo, tamano, sha_antes, sha_despues))
 
     def leer(revision):
         salida = git("show", f"{revision}:{RUTA_CATALOGO}", comprobar_salida=False)
@@ -1533,8 +2072,7 @@ def leer_propuesta(base: str, cabeza: str):
         tamano = git("cat-file", "-s", f"{revision}:{ruta}", comprobar_salida=False)
         if tamano.returncode != 0:
             return None
-        nombre = ruta.rsplit("/", 1)[-1]
-        tope = listas.TOPE_TROZO if listas.es_de_normas(ruta) else canales.TOPES.get(nombre, canales.TOPE_LOGO)
+        tope = tope_de_lectura(ruta)
         if int(tamano.stdout.decode().strip()) > tope:
             return b" " * (tope + 1)  # basta para que se rechace por tamaño
         return git("cat-file", "blob", f"{revision}:{ruta}").stdout  # también los logos: se mira qué son de verdad
@@ -1547,11 +2085,25 @@ def leer_propuesta(base: str, cabeza: str):
             guardados[revision] = archivos_sueltos(revision)
         return guardados[revision]
 
+    def listar_despues(carpeta):
+        """Todas las rutas bajo `carpeta` tras la propuesta (cualquier archivo, sin leerlo)."""
+        salida = git("ls-tree", "-r", "-z", "--name-only", "--full-tree", arbol, "--", carpeta, comprobar_salida=False)
+        return [r for r in salida.stdout.decode("utf-8", errors="replace").split("\0") if r]
+
     # `main` se lee con tolerancia (solo sirve para comparar); la propuesta, en bytes: `validar_catalogo` exige
     # UTF-8 estricto, como el parcheador.
     antes = leer(base)
     return (cambios, (antes.decode("utf-8", errors="replace") if antes is not None else None), leer(arbol), leer_archivo,
-            leer_sueltos)
+            leer_sueltos, listar_despues)
+
+
+def tope_de_lectura(ruta: str) -> int:
+    """Hasta cuántos bytes se lee un archivo de `canales/` (o de `normas/`, o `catalogo/canales.json`) para juzgarlo."""
+    if ruta == RUTA_CANALES_MAIN:
+        return TOPE_CANALES_MAIN
+    if listas.es_de_normas(ruta):
+        return listas.TOPE_TROZO
+    return canales.TOPES.get(ruta.rsplit("/", 1)[-1], canales.TOPE_LOGO)
 
 
 def archivos_sueltos(revision: str) -> dict:
@@ -1582,6 +2134,37 @@ def archivos_sueltos(revision: str) -> dict:
                                 capture_output=True, check=True).stdout
         i = 0
         for ruta, sha in pedir:
+            fin = salida.index(b"\n", i)
+            _, _, tamano = salida[i:fin].split(b" ")
+            inicio = fin + 1
+            resultado[ruta] = salida[inicio:inicio + int(tamano)]
+            i = inicio + int(tamano) + 1
+    return resultado
+
+
+def archivos_de_carpeta(revision: str, carpeta: str, tope_cada: int, tope_cuantos: int) -> dict:
+    """{ruta: bytes} de los `.json` normales que están justo en `carpeta` en `revision` (las solicitudes de etiqueta).
+    Uno que pasa de `tope_cada` cuenta, vacío; pasado `tope_cuantos` no se lee más (quien llama lo rechaza por eso)."""
+    salida = git("ls-tree", "-z", "-l", "--full-tree", revision, "--", carpeta,
+                 comprobar_salida=False).stdout.decode("utf-8", errors="replace")
+    pedir, resultado = [], {}
+    for entrada in (e for e in salida.split("\0") if e):
+        cabecera, ruta = entrada.split("\t", 1)
+        modo, tipo, sha, tamano = cabecera.split()
+        if modo != "100644" or tipo != "blob" or not ruta.endswith(".json"):
+            continue
+        if len(resultado) + len(pedir) >= tope_cuantos:
+            resultado[ruta] = b""
+            break
+        if tamano.isdigit() and int(tamano) <= tope_cada:
+            pedir.append((ruta, sha))
+        else:
+            resultado[ruta] = b""
+    if pedir:
+        salida = subprocess.run(["git", "cat-file", "--batch"], input="".join(f"{sha}\n" for _, sha in pedir).encode(),
+                                capture_output=True, check=True).stdout
+        i = 0
+        for ruta, _ in pedir:
             fin = salida.index(b"\n", i)
             _, _, tamano = salida[i:fin].split(b" ")
             inicio = fin + 1
@@ -1662,7 +2245,7 @@ def aviso_fallo_instalacion(fusionar: bool) -> str:
             "escritura), o sube cualquier cambio a esta misma propuesta.")
 
 
-SHA = re.compile(r"^[0-9a-f]{40}$")
+SHA = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 def cabeza_del_evento(propuesta: dict, entorno) -> str:
@@ -2083,18 +2666,18 @@ def main() -> int:
         motivos = ["La propuesta choca con cambios que ya están publicados en `main`. Actualízala con lo "
                    "último de `main` y vuelve a subirla."]
     else:
-        cambios, antes, despues, leer_archivo, leer_sueltos = leido
+        cambios, antes, despues, leer_archivo, leer_sueltos, listar_despues = leido
         motivos = comprobar(cambios, antes, despues, permisos, prohibidos=prohibidos, leer_paquete=rutas_del_paquete,
                             leer_archivo=leer_archivo, ids_duenos=frozenset(ids_duenos), cuenta_de=cuenta_de,
                             rol_externo=rol_externo, leer_sueltos=leer_sueltos,
                             cuentas=[i for _, i in cuentas if i is not None], creada_el=creada_el,
-                            solicitudes_abiertas=lambda etiqueta: abiertas_con(etiqueta, autor))
+                            solicitudes_abiertas=lambda etiqueta: abiertas_con(etiqueta, autor),
+                            cuerpo=propuesta.get("body") or "", listar_main=lambda carpeta: archivos_de_carpeta(
+                                base, carpeta, solicitudes.TOPE_ARCHIVO, solicitudes.TOPE_ARCHIVOS_ETIQUETA),
+                            listar_despues=listar_despues, altas=lambda: altas_de_canales(base),
+                            uid_usado=lambda uid: uid_usado_en(base, uid))
         if not permisos.es_dueno:
-            try:
-                sol = solicitudes.clasificar([(c.ruta, c.estado) for c in cambios],
-                                             lambda r: leer_archivo(r, "antes") is not None)
-            except ValueError:
-                sol = None
+            sol = solicitud_de(cambios, leer_archivo, leer_sueltos, propuesta.get("body") or "")
 
     # La etiqueta `aprobada` solo la pone el Dueño: si la pone otra cuenta, el robot la quita.
     if solicitudes.aprobacion(os.environ, ids_duenos) == "ajena":
@@ -2143,8 +2726,8 @@ def main() -> int:
         comentar(api, numero, texto)
         resumen(texto)
         return 1
-    resultado = api("PUT", f"/pulls/{numero}/merge",
-                    {"sha": cabeza, "merge_method": "squash"}, tolerar=(405, 409, 422))
+    fusion = datos_de_fusion(cabeza, numero, propuesta.get("title"), sol, autor, autor_id)
+    resultado = api("PUT", f"/pulls/{numero}/merge", fusion, tolerar=(405, 409, 422))
     if resultado is None:
         texto = (aprobado + "\n\n⚠️ Pero no se ha podido publicar sola: se ha cruzado con otro cambio. "
                  "Actualiza la propuesta con lo último de `main` y el robot lo vuelve a intentar.")
@@ -2154,6 +2737,24 @@ def main() -> int:
     comentar(api, numero, aprobado + "\n\nPublicada. Los parcheadores la verán en unos minutos.", solo_si_existe=True)
     resumen(aprobado + "\n\nPublicada.")
     return 0
+
+
+def datos_de_fusion(cabeza: str, numero: int, titulo, sol, autor: str, autor_id: int) -> dict:
+    """Lo que se manda a GitHub al fusionar. El título y el mensaje del commit los pone siempre el robot: si no, GitHub
+    copia los mensajes de los commits de la rama y cualquiera podría colar una línea `Historial-central:` en `main`
+    (publicar.py, además, la comprueba con GitHub antes de aceptarla). Del título de la propuesta solo queda el texto,
+    en una línea y sin la marca."""
+    marca = solicitudes.MARCA_HISTORIAL.strip()
+    limpio = " ".join(str(titulo or "").split())[:200]
+    while marca.lower() in limpio.lower():
+        inicio = limpio.lower().index(marca.lower())
+        limpio = limpio[:inicio] + "Historial central" + limpio[inicio + len(marca):]
+    fusion = {"sha": cabeza, "merge_method": "squash", "commit_title": f"{limpio or 'Propuesta'} (#{numero})",
+              "commit_message": f"Publicada por el robot de permisos (propuesta #{numero})."}
+    if sol is not None and sol.tipo in solicitudes.DE_PROGRAMA:
+        # De esta línea sale la fila del Historial global.
+        fusion["commit_message"] = solicitudes.linea_historial(sol, autor, autor_id, numero)
+    return fusion
 
 
 if __name__ == "__main__":

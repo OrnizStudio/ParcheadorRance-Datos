@@ -15,6 +15,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import particion  # noqa: E402
+import cambio_arroba  # noqa: E402
+import canales  # noqa: E402
 import solicitudes  # noqa: E402
 from permisos import Cambio, Permisos, Rol, comprobar  # noqa: E402
 from test_fase_d_canales import OTRO, PARCHE_ES, canal_json, main_con_dos_canales  # noqa: E402
@@ -33,23 +35,31 @@ def miembro(cuenta_id=YO, cuenta="yo", rol="propietario", estado="activo"):
     return {"id": cuenta_id, "cuenta": cuenta, "rol": rol, "desde": HOY.isoformat(), "estado": estado}
 
 
+UID_NUEVO = "c-0123456789ab"
+
+
 def nuevo_canal(main=None, canal=NUEVO, nombre="Traductores Galos", miembros=None, **campos):
+    """La solicitud de canal nuevo que hace la app (con su `uid`; `uid=None` lo quita)."""
     p = Propuesta(main or main_con_dos_canales())
     objeto = canal_json(canal, nombre, paquetes=("galos/parches",))
-    objeto.update({"creado": HOY.isoformat(), **campos})
+    objeto.update({"creado": HOY.isoformat(), "uid": UID_NUEVO, **campos})
+    if objeto["uid"] is None:
+        del objeto["uid"]
     p.poner(f"canales/{canal}/canal.json", objeto)
     p.poner(f"canales/{canal}/miembros.json", {"esquema": 1, "miembros": miembros or [miembro()]})
     return p
 
 
-def juzgar(p, permisos=None, creada=datetime.date(2025, 1, 1), abiertas=0, login="yo", cambios=None):
+def juzgar(p, permisos=None, creada=datetime.date(2025, 1, 1), abiertas=0, login="yo", cambios=None, altas=None,
+           uid_usado=None, ahora=None):
     texto = particion.texto_json(CATALOGO).decode("utf-8")
     lados = {"antes": p.antes, "despues": p.despues}
     return comprobar(cambios or p.cambios(), texto, texto.encode(),
                      permisos or Permisos(Rol.NINGUNO, cuenta_id=YO),
                      leer_archivo=lambda ruta, lado: lados[lado].get(ruta), leer_sueltos=lambda lado: lados[lado],
                      hoy=HOY, ids_duenos=frozenset({DUENO}), cuenta_de=lambda i: login if i == YO else f"c{i}",
-                     creada_el=lambda i: creada, solicitudes_abiertas=lambda etiqueta: abiertas)
+                     creada_el=lambda i: creada, solicitudes_abiertas=lambda etiqueta: abiertas, altas=altas,
+                     uid_usado=uid_usado, ahora=ahora)
 
 
 def hay(motivos, texto):
@@ -121,12 +131,56 @@ class CanalNuevo(unittest.TestCase):
     def test_programa_esta_reservado(self):
         self.assertTrue(hay(juzgar(nuevo_canal(canal="programa", nombre="Programa")), "reservado por el programa"))
 
-    def test_un_arroba_que_ya_existio(self):
+    def test_un_arroba_que_acaba_de_dejar_otro_canal(self):
+        # Bloqueado 24 h desde la fusión del cambio (la hora la da el historial de `main`); después, libre. Lo que
+        # diga `hasta` en el `canal.json` no cuenta.
         main = main_con_dos_canales()
         canal = canal_json()
-        canal["idAnteriores"] = [{"id": NUEVO, "hasta": "2026-11-01"}]
+        canal["idAnteriores"] = [{"id": NUEVO, "hasta": "2020-01-01"}]
         main[f"canales/{OTRO}/canal.json"] = particion.texto_json(canal)
-        self.assertTrue(juzgar(nuevo_canal(main)))
+
+        def utc(texto):
+            return datetime.datetime.fromisoformat(texto).replace(tzinfo=datetime.timezone.utc)
+        altas = cambio_arroba.Altas([(NUEVO, utc("2026-01-01T00:00:00")), (OTRO, utc("2026-11-24T10:00:00"))])
+        motivos = juzgar(nuevo_canal(main), altas=altas, ahora=utc("2026-11-25T09:59:59"))
+        self.assertTrue(hay(motivos, "bloqueado 24 horas"), motivos)
+        self.assertEqual([], juzgar(nuevo_canal(main), altas=altas, ahora=utc("2026-11-25T10:00:00")))
+        # Las altas pueden venir como función (solo se llama si hay algún canal que haya cambiado de @).
+        self.assertEqual([], juzgar(nuevo_canal(main), altas=lambda: altas, ahora=utc("2026-11-25T10:00:00")))
+        # Sin el historial no se sabe cuándo fue: bloqueado (de más, nunca de menos).
+        self.assertTrue(hay(juzgar(nuevo_canal(main)), "bloqueado 24 horas"))
+        self.assertTrue(hay(juzgar(nuevo_canal(main), altas=cambio_arroba.Altas()), "bloqueado 24 horas"))
+
+    def test_el_uid_de_un_canal_nuevo(self):
+        self.assertEqual([], juzgar(nuevo_canal()))
+        # Ausente, con otra forma o de otro tipo: no.
+        self.assertTrue(hay(juzgar(nuevo_canal(uid=None)), "un canal nuevo lleva su `uid`"))
+        for malo in ("", "c-", "c-0123456789a", "c-0123456789abc", "C-0123456789AB", "c-0123456789AB", "c_0123456789ab",
+                     "c-0123456789ag", "x-0123456789ab", " c-0123456789ab", "c-0123456789ab\n", "c-0123456789ab ",
+                     "rance_fr", "ornizen", "c-" + "0" * 5000, 7, True, ["c-0123456789ab"], {"a": 1}):
+            motivos = juzgar(nuevo_canal(uid=malo))
+            self.assertTrue(hay(motivos, "`uid`"), (malo, motivos))
+        # Un @ nunca tiene forma de uid, ni un uid nuevo vale como @.
+        self.assertIsNone(canales.ID_CANAL.match(UID_NUEVO))
+        self.assertIsNone(canales.UID_NUEVO.match("c_0123456789ab"))
+        self.assertTrue(juzgar(nuevo_canal(canal=UID_NUEVO)))
+        # Repetido: el de otro canal de `main` (escrito, o el @ de un canal de antes de los uid).
+        main = main_con_dos_canales()
+        main[f"canales/{OTRO}/canal.json"] = particion.texto_json({**canal_json(), "uid": UID_NUEVO})
+        self.assertTrue(hay(juzgar(nuevo_canal(main)), "ya es de otro canal"))
+        self.assertEqual([], juzgar(nuevo_canal(main, uid="c-ffffffffffff")))
+        # Reutilizado: estuvo en un `canal.json` de `main`, aunque el canal ya no exista.
+        usados = []
+
+        def uid_usado(uid):
+            usados.append(uid)
+            return uid == UID_NUEVO
+        self.assertTrue(hay(juzgar(nuevo_canal(), uid_usado=uid_usado), "no se reutiliza"))
+        self.assertEqual([], juzgar(nuevo_canal(uid="c-ffffffffffff"), uid_usado=uid_usado))
+        self.assertEqual([UID_NUEVO, "c-ffffffffffff"], usados)
+        # Uno con mala forma ni se busca en el historial.
+        juzgar(nuevo_canal(uid="c-zzz"), uid_usado=uid_usado)
+        self.assertEqual(2, len(usados))
 
     def test_un_canal_bloqueado_no_se_vuelve_a_pedir(self):
         main = main_con_dos_canales()

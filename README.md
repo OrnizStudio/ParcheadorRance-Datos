@@ -13,10 +13,12 @@ huella dactilar de cada archivo, con la que no se puede reconstruir el juego).
 | Sitio | Qué es |
 |---|---|
 | [`juegos/`](juegos/) | **Lo central de cada juego** (desde la fase B de los canales): `juegos/<juego>/juego.json` (títulos, sinopsis, imágenes, detección, quién lo dio de alta) y `juegos/<juego>/ediciones/<edición>.json` (nombre, huella, tiendas, lanzamiento). |
-| `canales/<canal>/` | Cada canal: `canal.json`, `miembros.json`, `lista-negra.json` y **`parches/<juego>.json`**, su parche de ese juego (visible, estado de la traducción, opciones, versiones, huellas parcheadas…). |
+| `canales/<canal>/` | Cada canal: `canal.json`, `miembros.json`, `lista-negra.json`, `ficha.json` (su ficha pública, opcional) y **`parches/<juego>.json`**, su parche de ese juego (visible, estado de la traducción, opciones, versiones, huellas parcheadas…). |
 | [`catalogo/catalogo.json`](catalogo/catalogo.json) | **El catálogo** que descarga el parcheador al abrirse (esquema 1). Desde la fase B **no se edita a mano**: lo escribe el robot juntando `juegos/` y `canales/ornizen/parches/`, `normas/etiquetas.json` y `programa/parcheador.json`. |
+| `catalogo/canales.json` | **Los canales para la app** (fase D): de cada canal, `id` (su @), `uid` (su identidad fija, ver «Identidad de un canal y cambio de @»), `estado`, `verificado`, `paquetes` (sus repositorios de paquetes: la lista blanca de descargas) y `adultos`; `arrobaReusada: true` si su @ ya fue de otro canal; si ha cambiado de @, también `ultimoCambio` (el instante UTC de su último cambio de @), `idAnteriores` (sus @ de antes) y `redirige` (`[{ id, hasta, cambio }]`: los que dejó en los últimos 90 días). En la raíz, `anterioresIncompletos: true` si ahí no se ven con seguridad todos los @ dejados (ver «Identidad de un canal y cambio de @»). Lo escribe el robot con el catálogo y con su misma `versionCatalogo`; la app solo lo usa si la versión coincide. **No se edita a mano**: una propuesta que lo cambie se rechaza, salvo si la hace el Dueño. Tope: 4 MB (unos 6 800 canales en el peor caso); si se pasara, no se actualiza y el catálogo se publica igual (la app se queda con el oficial). Cada repositorio de `paquetes` es de un solo canal (sin distinguir mayúsculas) y los de `OrnizStudio` solo los declara el oficial: el robot lo comprueba y, por si acaso, al publicar se quitan los repetidos. |
+| `historial/central/<AAAA-MM>.json` | **El Historial global** (fase D9): una fila por cada juego nuevo, edición nueva o cambio en la ficha central que publica un canal (directo si está verificado, o aprobado por el Dueño): `fecha`, `canal`, `cuenta`, `cuentaId`, `tipo` (`juego`, `edicion` o `central`), `juego`, `directa`, `propuesta`, `commit` y `cambios` (cada archivo de `juegos/<juego>/` con sus campos de primer nivel que cambian, o `nuevo`, `borrado`, `cambiado`). Lo escribe el robot; **no se edita a mano** (solo el Dueño puede). Tope: 2 MB por mes; si se pasara, se quedan las filas más nuevas y `recortadas` dice cuántas faltan. |
 | Rama [`publicado`](../../tree/publicado) | Lo que genera el robot para el parcheador y el Modo equipo: `indice.json`, el índice por juego de Programa › Juegos originales y, desde la 0.3.0, los juegos, canales, logos y etiquetas en trozos. No se toca a mano. |
-| `catalogo/juegos/<juego>/` | Las imágenes de cada juego (icono, banner, fondo, logo, portada). El catálogo las nombra con rutas relativas a `catalogo/`. |
+| `catalogo/juegos/<juego>/` | Las imágenes de cada juego (icono, banner, fondo, logo, portada). El catálogo las nombra con rutas relativas a `catalogo/`. Solo valen `<tipo>.<ext>` o `<tipo>-<aaaammdd>-<hhmmss>.<ext>` (`.png`, `.jpg`, `.jpeg`, `.webp`), en minúsculas y sin subcarpetas. |
 | [Releases](../../releases) | Las versiones del propio parcheador y los **paquetes de parche** publicados hasta la fase B (`<juego>-<edición>-<versión>.zip`). Desde la fase B, los paquetes nuevos van a las Releases de [`OrnizStudio/Ornizen-Parches`](https://github.com/OrnizStudio/Ornizen-Parches) (`canal.json` → `paquetes`); los ya publicados se quedan aquí. |
 | [`robot/`](robot/) y [`.github/workflows/`](.github/workflows/) | El **robot de permisos**: revisa cada cambio propuesto y lo publica solo si quien lo hace tiene permiso. Solo lo cambia el Propietario. |
 | [`normas/`](normas/) | Las normas generales, que solo cambia el Propietario: los archivos que **ningún parche puede tocar** (protección anticopia y cracks) y la cuenta del Propietario. |
@@ -294,9 +296,20 @@ Lo que comprueba el robot además de las reglas de siempre (`robot/sueltos.py`):
 El trabajo `publicar` (`robot/publicar.py`) corre tras cada fusión del robot y en `publicar.yml`: en cada subida
 directa a `main`, a mano y una vez al día. Hace dos cosas:
 
-- **Regenera el catálogo** si lo que dicen los archivos ha cambiado. Lo deja en la rama `robot/catalogo` y abre su
-  propuesta. Como las propuestas que abre GitHub Actions no lanzan el robot, el propio trabajo marca `permisos` en
+- **Regenera el catálogo** si lo que dicen los archivos ha cambiado, y con él `catalogo/canales.json` (los dos con
+  la misma `versionCatalogo`; si solo cambian los canales, el catálogo sube de versión igual). Un canal de la lista
+  negra general de canales sale `bloqueado`. Lo deja en la rama `robot/catalogo` y abre su propuesta. Como las propuestas que abre GitHub Actions no lanzan el robot, el propio trabajo marca `permisos` en
   verde en ese commit: su contenido sale entero de `main`. Después la fusiona.
+- **Apunta el Historial global** en la misma propuesta: al fusionar una solicitud de juego, edición o ficha central,
+  el robot pone como mensaje del commit una línea `Historial-central: {…}` (canal, cuenta, tipo, juego, propuesta).
+  El título y el mensaje de **todas** sus fusiones los pone el robot, nunca los de la propuesta ni los de sus commits.
+  `publicar` busca esas líneas en `main` y, antes de aceptar una, pregunta a GitHub por la propuesta: tiene que estar
+  fusionada justo en ese commit y ser de esa cuenta (id y nombre); si no, no sale y se avisa. Mira qué cambió cada
+  commit en `juegos/<juego>/` (un juego o una ficha sin cambios no sale) y añade la fila a
+  `historial/central/<AAAA-MM>.json`. Solo mira los commits posteriores a la fila más nueva que ya está en `main`
+  (lo recortado no vuelve a entrar), pregunta como mucho 50 propuestas por pasada y, si GitHub no contesta, sigue en
+  la siguiente. Un mes solo se escribe si cambian sus bytes. Si solo hay filas nuevas, la propuesta se llama
+  «Historial global del programa» y el catálogo no sube de versión.
 - **Escribe la rama `publicado`**, un único commit sin historia. En los trozos, `xx` son los dos primeros caracteres
   hexadecimales del SHA-256 del id (del juego o del canal): 256 trozos como mucho.
   - `indice.json` (esquema 1): `generado`, `main`, `versionCatalogo`, `launcher`, `grupo` (el de
@@ -309,10 +322,26 @@ directa a `main`, a mano y una vez al día. Hace dos cosas:
     `huellasParcheadas` ni `versiones`.
   - `detalle/<juego>/<canal>.json`: `{"esquema":1,"canal":…,"juego":…}`, el juego de ese canal entero.
   - `canales/<xx>.json`: todos los canales (también los retirados y bloqueados) con `id`, `nombre`, `descripcion`,
-    `verificado`, `adultos`, `estado`, `oculto`, `contacto` y `logo` (`{ruta, tamano, hash}` o `null`).
+    `verificado`, `adultos`, `estado`, `oculto`, `contacto`, `logo` (`{ruta, tamano, hash}` o `null`) y
+    `paquetes` (los repositorios de paquetes del canal, la lista blanca de descargas de la app). Un canal de
+    `normas/lista-negra/canales.json` sale `bloqueado`.
+  - `miembros/<xx>.json` (fase D; `xx` sale del SHA-256 del id de la cuenta en decimal): por cada cuenta, sus
+    canales `activo` y `retirado` con `rol`, `estado` e `invitadoPor` (los invitados). No salen los canales
+    bloqueados ni las cuentas vetadas (en la lista negra general o en la del canal). Es para enseñar en Modo equipo:
+    el robot sigue mirando el rol en `main` en cada propuesta.
+  - `buscar-canales.json` (fase D): el directorio, todos los canales menos los ocultos, con `id`, `nombre`,
+    `verificado`, `estado`, `adultos` y `parches` (cuántos juegos tienen parche publicado de ese canal).
+  - `retirados.json` (fase D): `{"esquema":1,"juegos":[{id, estado}],"canales":[{id, estado}]}`, los juegos (por su
+    estado central) y los canales `retirado` o `bloqueado`, para quien los tiene instalados. Las ediciones no tienen
+    estado propio. Si la lista negra de canales de `main` no se puede leer, no se publica nada.
   - `logos/<canal>.<png|webp|jpg>`: el logo de cada canal, si pesa 512 KB o menos y es PNG, WebP o JPEG de verdad
     (se mira el contenido); si no, el canal sale con `logo: null`.
   - `etiquetas.json`: `{"esquema":1,"etiquetas":[…]}`, las de `normas/etiquetas.json`.
+  - Para la ficha de cada canal (app 0.4.3), cada entrada de `canales/<xx>.json` lleva además `creado` (de
+    `canal.json`), `ficha` (lo de `ficha.json` sin `esquema`, o null si no hay o no vale entera; un `destacado` que
+    no es un juego con parche publicado de ese canal sale null), `equipo` (los miembros activos, sin invitados ni
+    vetados, del rol más alto al más bajo y luego por cuenta, como mucho 100) y `miembrosActivos` (cuántos son).
+    Nada de esto va a `catalogo/canales.json`.
 
   Todo sale de `main`, en JSON compacto y con las listas ordenadas: publicar dos veces lo mismo da los mismos bytes.
   Lo dañado de un juego o de un canal (un archivo que no se lee, un parche que no se junta, un `canal.json` con
@@ -321,6 +350,99 @@ directa a `main`, a mano y una vez al día. Hace dos cosas:
 
 Si algo no se puede publicar (archivos que no se juntan, un catálogo que la app no leería, un archivo de más de
 8 MB), para y lo dice en el resumen del trabajo. `main` se queda como estaba.
+
+## Identidad de un canal y cambio de @
+
+**La identidad de un canal es su `uid`, no su @.** El @ (`id`, el nombre de su carpeta) se puede cambiar y, pasado
+un tiempo, lo puede tomar otro canal; el `uid` no cambia nunca y no se repite.
+
+- **`uid` en `canal.json`**: `c-` y 12 hexadecimales en minúscula (`c-0123456789ab`). Lo genera el parcheador al
+  pedir el canal y el robot lo comprueba: la forma, que no sea el de otro canal y que no haya sido nunca el `uid` de
+  un `canal.json` de `main` (tampoco el de un canal que ya no existe: lo busca en el historial de git, en el campo
+  `uid`; citarlo en una descripción no lo gasta). Un @ no puede llevar `-`, así que ningún @ tiene forma de `uid`.
+  **Un canal nuevo sin `uid` se rechaza**, lo pida quien lo pida y también si lo crea el Dueño a mano.
+- **Escrito tal cual, sin escapes JSON**: en todo `canal.json` que se añade o se cambia, el `uid` va como
+  `"uid": "c-0123456789ab"`, sin escapes `\u…` ni en la clave ni en el valor (dirían lo mismo al leerlo, pero el
+  robot busca los `uid` ya usados por su texto, con `git log -G<uid>`, y no los encontraría). Si no, la propuesta se
+  rechaza, sea de quien sea (también del Dueño). Los escapes en otros campos no importan.
+- **Canales de antes de los `uid`**: no lo llevan escrito y su `uid` es su @. Si cambian de @, la propuesta lo
+  escribe (`"uid": "<@ viejo>"`) y desde entonces va escrito.
+- **Nadie lo cambia, tampoco el Dueño**: el `uid` de un canal que existe no cambia en ninguna propuesta (lo único
+  que puede hacer el Dueño a mano es escribir el que ya tenía), y no puede haber dos canales con el mismo. En un
+  cambio de @ tiene que ir escrito y ser el de siempre.
+- `catalogo/canales.json` publica siempre `uid` en cada fila. Si en `main` hubiera dos canales con el mismo (solo
+  con un arreglo a mano), no entra ninguno de los dos y el trabajo `publicar` avisa.
+- **Lo que el Dueño no puede arreglar sin cambiar la identidad de un canal** (a propósito: no hay vía para ello):
+  - **Deshacer el borrado de un canal.** Volver a crear `canales/<@>/canal.json` es crear un canal nuevo: su `uid`
+    de antes ya está usado y no se acepta, así que lleva uno sin estrenar y para la app es otro canal (sale con
+    `arrobaReusada`). Lo que había instalado del canal borrado no pasa al nuevo. Antes de borrar un canal, mejor
+    dejarlo `retirado` o `bloqueado`.
+  - **Arreglar un `canal.json` ilegible de un canal con `uid` `c-…`.** De un archivo que no se puede leer no se
+    sabe el `uid`, y entonces cuenta su @: el arreglo solo se acepta sin `uid` o con `uid` igual a su @, no con el
+    `c-…` que tenía. El canal sigue, pero con otra identidad (su @) para la app y para lo que le apuntaba por `uid`
+    (solicitudes, altas de juegos). Mientras está ilegible, no sale en `catalogo/canales.json`, que lleva
+    `anterioresIncompletos`. Un `canal.json` ilegible solo puede llegar a `main` por fuera del robot.
+
+**Lo instalado de antes de los `uid`** (dos marcas de `catalogo/canales.json`, booleanos `true`; si no tocan, no
+van, y ausente es `false`). La app, al pasar a su `uid` lo que se instaló cuando los canales se identificaban por su
+@, no puede dárselo al canal que hoy tiene ese @ si antes fue de otro:
+
+- **`arrobaReusada: true`** en la fila de un canal cuyo @ ya existió en `main` antes de él: su
+  `canales/<@>/canal.json` se ha añadido a `main` más de una vez según el historial de git (alguien tomó un @
+  dejado, o el Dueño borró un canal y otro pidió ese @). No distingue al canal que vuelve a su propio @
+  (A → B → A): la app busca antes por `uid`. Sin historial seguro (un clon superficial, git falla, o el historial no
+  dice cuándo se añadió ese `canal.json`), la llevan todas las filas: ante la duda, la app no migra a ese canal.
+  Son 21 bytes por fila; va también cuando se quitan los `idAnteriores` por tamaño.
+- **`anterioresIncompletos: true`** en la raíz cuando la app no puede fiarse de ver ahí todos los @ dejados: se
+  escribió sin `idAnteriores` ni `redirige` porque no cabían en 4 MB; o algún `canales/<c>/canal.json` de `main` no
+  sale como fila (no se puede leer, no vale, su `estado` no se conoce, repite el `uid` de otro, su carpeta no vale
+  como @, pasa de su tope, no es un archivo normal…); o no se ha podido leer el historial de `main`. Con ella la app
+  no migra nada: espera. El trabajo `publicar` avisa con el motivo (y con los primeros canales que faltan). Son 29
+  bytes, una vez. Si solo cambia esta marca, `canales.json` se reescribe igual (con el catálogo, que sube de
+  versión).
+
+**Cambio de @** (`robot/cambio_arroba.py`). Lo hace el Propietario del canal (o el Dueño), como mucho una vez cada
+30 días. La propuesta mueve la carpeta entera (`canales/<viejo>/` → `canales/<nuevo>/`, byte a byte) y en
+`canal.json` solo cambian `id`, `uid` (si no iba escrito) e `idAnteriores`, con una fila más al final:
+`{ "id": "<viejo>" }`.
+
+- **No hay otro camino, tampoco para el Dueño.** Una propuesta que quita un canal y crea otro (mezclada con otros
+  cambios, con más carpetas, a medias…) se rechaza: o es un cambio de @ con su forma exacta y cumple todas sus reglas
+  (versión mínima, 24 h, `uid` de siempre, `idAnteriores`, canal activo, carpeta nueva libre…), o no pasa. Hacerlo
+  en dos pasos (borrar el canal y crearlo después en otro @) tampoco sirve: un canal nuevo necesita un `uid` sin
+  estrenar. El Dueño solo está exento del límite de 30 días.
+- **La carpeta nueva tiene que estar libre del todo**: `canales/<nuevo>/` no puede existir en `main` con nada
+  dentro, aunque no tenga `canal.json`.
+- **Las fechas las pone el robot.** El día y la hora de un cambio son los de su fusión en `main`: salen del
+  historial de git (cuándo se añadió `canales/<nuevo>/canal.json`), no de la propuesta. La fila nueva no lleva
+  `hasta`; si lo trae (o `desde`), basta con que sea una fecha: no se mira. Ninguna propuesta falla por cruzar la
+  medianoche. El límite de 30 días se cuenta al segundo desde la fusión del cambio anterior, tenga el canal el @ que
+  tenga.
+- **El @ viejo queda bloqueado 24 horas** desde la fusión, para todos (también para el Dueño); después queda libre
+  para cualquiera. Mientras está bloqueado, tampoco vale un @ que se confunda con él. Vale para las tres formas de
+  llegar a un @: un cambio de @, una solicitud de canal nuevo y un canal que el Dueño crea a mano (hasta las 24 h
+  en punto no se añade ni se cambia nada en `canales/<@ dejado>/`). Sin el historial de `main` no se sabe cuándo se
+  dejó: bloqueado.
+- **`ultimoCambio`** en `catalogo/canales.json`: el instante UTC (`aaaa-mm-ddThh:mm:ssZ`) de la fusión del último
+  cambio de @ del canal, el mismo con que el robot mide los 30 días. Sale aunque otro canal haya tomado ya el @ que
+  dejó (y aunque `redirige` ya no lo lleve). Un canal que nunca ha cambiado no lo lleva.
+- **`redirige`** en `catalogo/canales.json`: los @ que el canal dejó en los últimos 90 días (como mucho 4), con
+  `cambio` (el instante UTC de la fusión) y `hasta` (su día). Sirve para mostrar o buscar el canal por su @ viejo. Si
+  otro canal toma ese @, gana el canal y deja de redirigir; si dos canales lo han dejado, redirige al último que lo
+  tuvo. `idAnteriores` (solo los @) se publica siempre.
+- **Nada depende del `canales.json` anterior**: ni los `uid` ni las horas se leen de él. Si no se puede leer, no se
+  reinicia nada.
+- **Cerrado hasta la 0.4.4**: mientras `launcher.versionMinima` de `programa/parcheador.json` de `main` sea anterior
+  a la `0.4.4` (o falte, esté vacía o no se pueda leer), el robot rechaza todo cambio de @, también del Dueño. Las
+  versiones anteriores identifican los canales por su @ y confundirían al canal que tomara un @ dejado con el que lo
+  dejó.
+- **Lo que se refiere a un canal lo hace por su `uid`**: las solicitudes de verificación y de etiqueta
+  (`solicitudes/…`) y el `alta` de un juego o una edición llevan `uid` junto a `canal`, y el robot comprueba que sea
+  el del canal (solo se puede omitir si es igual que su @, como en los canales que nunca han cambiado). Las de antes
+  de los `uid` no lo llevan y son del canal cuyo `uid` es ese @. Así el canal que toma un @ dejado no hereda las
+  solicitudes pendientes, las resueltas ni los juegos «dados de alta por» del anterior, y el que cambia de @ no los
+  pierde. La línea `Historial-central` del commit lleva también el `uid`. Un canal con una solicitud sin resolver no
+  cambia de @.
 
 ## Solicitudes (fase D de los canales)
 
@@ -334,13 +456,31 @@ Lo que alguien no puede hacer directamente lo pide con una propuesta normal que 
   vigentes aceptadas. Si todo está bien, el robot le pone la etiqueta `solicitud:canal`, deja la comprobación en
   verde y **no** la publica: la publica cuando el Dueño del programa pone la etiqueta `aprobada`, solo en esa
   ejecución y con el commit de ese momento. Si `aprobada` la pone otra cuenta, el robot la quita; si después se sube
-  otro cambio, la `aprobada` de antes se quita y hay que volver a ponerla. Para rechazarla, el Dueño la cierra con un
-  comentario.
+  otro cambio, la `aprobada` de antes se quita y hay que volver a ponerla.
 - **Verificación**: `solicitudes/verificacion/<c>.json` (`esquema`, `canal`, `motivo`, `pedidaPor`, `fecha`), que
   sube el Propietario del canal. Hacen falta una versión pública, 2 miembros activos, un enlace de contacto y ninguna
   versión retirada en los últimos 90 días con un paquete en la lista negra. Si cumple, se publica sola; el Dueño la
   resuelve luego con su propia propuesta (`verificacion` en `canal.json`; `estado`, `respuesta` y `resuelta` en la
   solicitud).
+- **Juego nuevo, edición nueva y cambio en la ficha central** (`solicitud:juego`, `solicitud:edicion`,
+  `solicitud:central`): una propuesta que solo toca `juegos/<j>/` y sus imágenes en `catalogo/juegos/<j>/`, sin
+  borrar nada (el parche del canal, aparte, cuando el juego esté). La envía un Administrador o un Propietario del
+  canal, que sale de `alta.canal` de los archivos nuevos o, en la ficha central, de la marca `<!-- canal: <c> -->` del
+  cuerpo de la propuesta (si están las dos, tienen que coincidir; en la ficha central el canal tiene que tener parche
+  del juego en `main`). El canal tiene que existir en `main`, activo y sin bloquear. Si está **verificado** en `main`,
+  se publica sola; si no, etiqueta y `aprobada`, como el canal nuevo, con un tope de 10 abiertas entre las tres por
+  cuenta. Una edición nueva solo añade la edición: sus archivos y, en `juego.json`, su id al final de `ediciones`; si
+  además cambia la ficha, una edición que ya estaba o una imagen, se juzga como cambio en la ficha central (pide
+  parche del juego). Un juego nuevo no puede llevar el mismo id de Steam o de GOG que otro, ni una ficha central o
+  edición nueva añadirlo (`123`, `"0123"`, `"+123"` y `123.0` son el mismo id). Las ediciones y la ficha del canal
+  oficial siguen con las reglas por campo de siempre (un Editor del oficial registra ediciones).
+- **Etiqueta global**: `solicitudes/etiquetas/<n>.json` (`esquema`, `canal`, `nombre` ≤ 24, `paraQue` ≤ 300,
+  `pedidaPor`, `fecha`), con `<n>` el nombre en minúsculas, sin acentos y con `-` (`solicitudes.nombre_de_archivo`).
+  La sube un Administrador o un Propietario del canal, solo si no existe ya ese archivo ni una etiqueta (ni otra pedida)
+  con ese nombre (sin contar espacios ni guiones: «Hen tai» es «Hentai»), si el nombre no se parece a uno reservado
+  (como los canales: «Orniz…» es del Dueño) y con como mucho 10 pendientes (sin `estado`) por canal. Se publica sola; el Dueño la resuelve con su propia
+  propuesta (crea la etiqueta en `normas/etiquetas.json` y pone `estado`, `respuesta` y `resuelta`).
+- **Rechazar** una solicitud que espera: la app comenta con `<!-- rechazo -->` y la cierra. El robot no lo lee.
 
 ## Contenido de pruebas
 
