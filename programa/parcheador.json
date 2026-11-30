@@ -1,20 +1,19 @@
 {
   "esquema": 1,
   "launcher": {
-    "ultimaVersion": "0.4.0",
+    "ultimaVersion": "0.4.4",
     "versionMinima": "",
     "motivoUrgente": "",
     "novedades": [
-      "Canales: además del canal oficial de Ornizen, ahora puedes descubrir y seguir otros canales de traducción desde el directorio de canales.",
-      "Primera vez: eliges a qué canales te suscribes; con un botón te suscribes al oficial.",
-      "Cada juego muestra los parches de los canales que sigues y puedes elegir cuál instalar.",
-      "Modo equipo: CMS por canal con selector de canal, cola de subidas por canal y solicitudes al Dueño del programa.",
-      "Crear mi canal: pide tu propio canal desde la app (se activará cuando el directorio de canales esté abierto).",
-      "Textos en inglés revisados y muchos arreglos de estabilidad."
+      "Los canales pueden cambiar de @: el antiguo queda bloqueado 24 horas y lleva al canal nuevo durante 90 días.",
+      "Lo instalado y lo suscrito siguen al canal aunque cambie de @.",
+      "Aceptar desde el parcheador una invitación a un canal.",
+      "Aviso cuando un nombre se parece a otro por letras que se confunden (0 y O, l e I).",
+      "El Modo equipo avisa si tu versión es demasiado antigua para editar."
     ],
-    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.0/ParcheadorOrnizen-0.4.0-win-x64.zip",
-    "tamano": 25684081,
-    "hash": "blake3:33fe127c3a7312a1c84547b8384530d6e659771b9daa8d32317c0cd1f52aad44"
+    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.4/ParcheadorOrnizen-0.4.4-win-x64.zip",
+    "tamano": 26273482,
+    "hash": "blake3:0f4ff932233afac4b350c8a8d2602f86607067dd5367a01ae638de8d4b63d742"
   },
   "grupo": {
     "nombre": "canal1"
