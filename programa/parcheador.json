@@ -1,19 +1,21 @@
 {
   "esquema": 1,
   "launcher": {
-    "ultimaVersion": "0.4.4",
-    "versionMinima": "",
+    "ultimaVersion": "0.4.5",
+    "versionMinima": "0.4.4",
     "motivoUrgente": "",
     "novedades": [
-      "Los canales pueden cambiar de @: el antiguo queda bloqueado 24 horas y lleva al canal nuevo durante 90 días.",
-      "Lo instalado y lo suscrito siguen al canal aunque cambie de @.",
-      "Aceptar desde el parcheador una invitación a un canal.",
-      "Aviso cuando un nombre se parece a otro por letras que se confunden (0 y O, l e I).",
-      "El Modo equipo avisa si tu versión es demasiado antigua para editar."
+      "La app abre mucho más rápido con muchos juegos y no se traba durante las descargas.",
+      "Más segura: solo abre enlaces web y solo se actualiza desde las publicaciones oficiales.",
+      "Instalar se detiene si el juego está abierto y no deja archivos a medias.",
+      "Los paquetes dañados o enormes se rechazan antes de llenar el disco.",
+      "Mis canales sin suscripciones muestra un aviso con «Buscar canales».",
+      "Modo equipo: entrar y buscar es varias veces más rápido; las subidas se pueden cancelar y reintentar y aguantan cortes de GitHub.",
+      "Pulido visual: textos, listas y avisos que ya no se cortan ni se tapan."
     ],
-    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.4/ParcheadorOrnizen-0.4.4-win-x64.zip",
-    "tamano": 26273482,
-    "hash": "blake3:0f4ff932233afac4b350c8a8d2602f86607067dd5367a01ae638de8d4b63d742"
+    "url": "https://github.com/OrnizStudio/ParcheadorRance-Datos/releases/download/parcheador-0.4.5/ParcheadorOrnizen-0.4.5-win-x64.zip",
+    "tamano": 27288070,
+    "hash": "blake3:430c16e0e4b2725006e3d0b1abe5075c3c6e09ca855824991703daaba61cb273"
   },
   "grupo": {
     "nombre": "canal1"
