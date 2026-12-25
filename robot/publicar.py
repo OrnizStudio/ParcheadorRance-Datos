@@ -38,6 +38,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 import re
 
@@ -958,11 +959,30 @@ def _entorno_con_token(token: str | None):
     return entorno
 
 
+def _blobs(contenidos: list) -> list:
+    """Escribe cada contenido (bytes) como blob en el repositorio local y devuelve sus sha, en el mismo orden, con un
+    solo `git hash-object --stdin-paths` (uno por archivo tardaba con miles de archivos)."""
+    if not contenidos:
+        return []
+    with tempfile.TemporaryDirectory() as carpeta:
+        rutas = []
+        for i, datos in enumerate(contenidos):
+            ruta = os.path.join(carpeta, str(i))
+            with open(ruta, "wb") as archivo:
+                archivo.write(datos)
+            rutas.append(ruta)
+        # Sin filtros ni conversiones de fin de línea: el blob es exactamente lo escrito (como con `--stdin`).
+        shas = _git("hash-object", "-w", "--no-filters", "--stdin-paths",
+                    entrada=("\n".join(rutas) + "\n").encode()).decode().split()
+    if len(shas) != len(contenidos):
+        raise ErrorPublicar(f"git ha escrito {len(shas)} archivos de {len(contenidos)}.")
+    return shas
+
+
 def _arbol(archivos: dict) -> str:
     """El árbol de git con esos archivos (rutas con carpetas), escrito en el repositorio local; devuelve su sha."""
     carpetas = {}
-    for ruta, datos in archivos.items():
-        sha = _git("hash-object", "-w", "--stdin", entrada=datos).decode().strip()
+    for (ruta, _), sha in zip(archivos.items(), _blobs(list(archivos.values()))):
         *partes, nombre = ruta.split("/")
         carpetas.setdefault(tuple(partes), []).append(("100644", "blob", sha, nombre))
     todas = set()
@@ -989,9 +1009,10 @@ def _arbol_con(base: str, cambios: dict) -> str:
     indice = dict(os.environ, GIT_INDEX_FILE=os.path.join(carpeta_git, "publicar-index"))
     try:
         _git("read-tree", base, entorno=indice)
-        for ruta, datos in sorted(cambios.items()):
-            sha = _git("hash-object", "-w", "--stdin", entrada=datos).decode().strip()
-            _git("update-index", "--add", "--cacheinfo", f"100644,{sha},{ruta}", entorno=indice)
+        rutas = sorted(cambios)
+        if rutas:
+            entrada = "".join(f"100644 {sha}\t{ruta}\0" for ruta, sha in zip(rutas, _blobs([cambios[r] for r in rutas])))
+            _git("update-index", "-z", "--index-info", entrada=entrada.encode("utf-8"), entorno=indice)
         return _git("write-tree", entorno=indice).decode().strip()
     finally:
         try:

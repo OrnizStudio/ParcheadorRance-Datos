@@ -1,9 +1,13 @@
-# Pasa las pruebas de las reglas del robot cada vez que cambia en `main`.
+# Pasa las pruebas de las reglas del robot cada vez que cambia en `main` y en cada propuesta que lo toca (antes de
+# fusionarla). `pull_request` (no `_target`): corre el código de la propuesta, pero sin secretos y con un token que solo
+# lee; no comenta ni escribe nada.
 name: Pruebas del robot
 
 on:
   push:
     branches: [main]
+    paths: ['robot/**', 'normas/**', '.github/workflows/pruebas-robot.yml']
+  pull_request:
     paths: ['robot/**', 'normas/**', '.github/workflows/pruebas-robot.yml']
   workflow_dispatch:
 
@@ -17,9 +21,11 @@ env:
 jobs:
   pruebas:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # `-I`: sin la carpeta actual (la raíz del repositorio) en sys.path, para que un `unittest.py` o similar en
       # la raíz no se ejecute en lugar de las pruebas. `discover` añade solo robot/pruebas, que es del Propietario.
       - run: python3 -I -B -m unittest discover -s robot/pruebas -t robot/pruebas -v

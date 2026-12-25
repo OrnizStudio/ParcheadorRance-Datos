@@ -43,6 +43,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -133,6 +134,19 @@ CAMPOS_ADMIN_EDICION = ("etiquetas",)
 
 # Paquetes nuevos (sin revisar) que el robot baja y revisa en una sola propuesta.
 TOPE_PAQUETES_NUEVOS = 20
+# Lo más que el robot baja en una sola ejecución, sumando el `tamano` de todos los paquetes nuevos: más, y se pide
+# repartirlos en varias propuestas (sin bajar ninguno).
+TOPE_BYTES_DESCARGAS = 8 * 1024 * 1024 * 1024
+# Lo más que puede tardar un paquete en bajar, y todos juntos (el trabajo se corta a los 20 minutos): un servidor que
+# manda los bytes con cuentagotas no lo tiene ocupado hasta entonces.
+SEGUNDOS_POR_PAQUETE = 5 * 60
+SEGUNDOS_DESCARGAS = 9 * 60
+# Sin bytes durante este tiempo, la descarga se da por cortada.
+SEGUNDOS_SIN_DATOS = 30
+# Dónde puede estar un paquete (Releases de GitHub) y adónde puede redirigir la descarga: siempre por https.
+HOST_DE_PAQUETES = "github.com"
+HOSTS_DE_DESCARGA = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
+REDIRECCIONES_MAXIMAS = 5
 
 # Claves de la raíz del catálogo que cualquiera con permiso sobre un juego puede tocar.
 RAIZ_LIBRE = ("juegos", "versionCatalogo")
@@ -412,6 +426,7 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
 
     cat_antes = _leer_json(antes)
     cat_despues = None
+    paquetes_por_revisar = None  # se bajan al final, y solo si no hay ya otro motivo para rechazarla (A1)
     if toca_catalogo and not isinstance(cat_antes, dict) and not manda:
         # Sin el catálogo de `main` no se puede comparar campo a campo qué cambia: hasta que lo arregle quien manda en
         # todo, nadie más lo toca (cuarta revisión, 2.5).
@@ -421,10 +436,11 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
         cat_despues, errores = validar_catalogo(despues, cat_antes, puede_rescatar=manda)
         motivos += errores
         if cat_despues is not None:
-            # Para todos los roles, también Administradores y Propietario: no hay excepción posible.
-            motivos += comprobar_archivos_protegidos(cat_antes, cat_despues,
-                                                     list(prohibidos) + _prohibidos_del_canal(leer_archivo, canal),
-                                                     leer_paquete, vetada_en_manifiesto)
+            # Para todos los roles, también Administradores y Propietario: no hay excepción posible. Aquí solo lo que
+            # dice el catálogo (`huellasParcheadas`): los paquetes nuevos se bajan al final (ver abajo).
+            todos_prohibidos = list(prohibidos) + _prohibidos_del_canal(leer_archivo, canal)
+            motivos += comprobar_archivos_protegidos(cat_antes, cat_despues, todos_prohibidos, None)
+            paquetes_por_revisar = (cat_antes, cat_despues, todos_prohibidos, vetada_en_manifiesto)
             motivos += comprobar_largos(cat_antes, cat_despues)
 
     juegos_antes = _juegos_por_id(cat_antes)
@@ -438,7 +454,14 @@ def comprobar(cambios, antes, despues, permisos: Permisos, prohibidos=(), leer_p
             motivos += _comprobar_campos(para_reglas[0], para_reglas[1], del_canal)
         else:
             motivos += _comprobar_campos(cat_antes, cat_despues, del_canal)
-    return _sin_repetidos(motivos)
+    motivos = _sin_repetidos(motivos)
+    # Bajar paquetes cuesta (hasta 4 GB cada uno, de una dirección que pone la propuesta): solo cuando todo lo demás ya
+    # pasa, es decir, cuando quien la hace tiene permiso para lo que cambia y cada dirección está en las Releases de su
+    # canal. Una propuesta que ya se rechaza (de cualquiera, desde una copia) no hace que el robot baje nada.
+    if paquetes_por_revisar is not None and leer_paquete is not None and not motivos:
+        motivos = _sin_repetidos(comprobar_archivos_protegidos(*paquetes_por_revisar[:3], leer_paquete,
+                                                               paquetes_por_revisar[3]))
+    return motivos
 
 
 def _canonico(objeto: dict, sin: str) -> str:
@@ -1388,15 +1411,31 @@ def comprobar_archivos_protegidos(cat_antes, cat_despues: dict, prohibidos, leer
 
     if leer_paquete is not None:
         ya_publicados = {_clave_paquete(p) for _, p in _paquetes(cat_antes)}
-        revisados = set()
+        nuevos, revisados = [], set()
         for donde, paquete in _paquetes(cat_despues):
             clave = _clave_paquete(paquete)
             if clave in ya_publicados or clave in revisados:
                 continue  # ya se revisó cuando se publicó (o más arriba en esta misma propuesta)
             revisados.add(clave)
-            if len(revisados) > TOPE_PAQUETES_NUEVOS:
-                motivos.append(f"La propuesta trae más de {TOPE_PAQUETES_NUEVOS} paquetes nuevos y el robot los baja "
-                               "y revisa todos: repártelos en varias propuestas.")
+            nuevos.append((donde, paquete))
+        # Los topes se miran antes de bajar nada: si no, una propuesta podría hacer que el robot bajara 19 paquetes
+        # enormes para rechazarla en el 21.
+        if len(nuevos) > TOPE_PAQUETES_NUEVOS:
+            motivos.append(f"La propuesta trae más de {TOPE_PAQUETES_NUEVOS} paquetes nuevos y el robot los baja "
+                           "y revisa todos: repártelos en varias propuestas.")
+            nuevos = []
+        total = sum(p.get("tamano") for _, p in nuevos if _es_entero(p.get("tamano")) and p.get("tamano") > 0)
+        if total > TOPE_BYTES_DESCARGAS:
+            motivos.append(f"Los paquetes nuevos de la propuesta pesan {total / 1073741824:.1f} GB entre todos y el robot "
+                           f"baja como mucho {TOPE_BYTES_DESCARGAS // 1073741824} GB en cada comprobación: repártelos "
+                           "en varias propuestas.")
+            nuevos = []
+        empezo = time.monotonic()
+        for donde, paquete in nuevos:
+            if time.monotonic() - empezo > SEGUNDOS_DESCARGAS:
+                motivos.append(f"{donde}: no se ha podido revisar el paquete `{paquete.get('url')}`: bajar los paquetes "
+                               f"de la propuesta ha tardado más de {SEGUNDOS_DESCARGAS // 60} minutos. Repártelos en "
+                               "varias propuestas o vuelve a lanzar la comprobación.")
                 break
             try:
                 rutas = leer_paquete(paquete)
@@ -1505,12 +1544,17 @@ def rutas_del_paquete(paquete: dict, calcular_hash=None, abrir=None) -> list:
             raise PaqueteIlegible("el robot no tiene BLAKE3 instalado (avisa a un Administrador).")
         calcular_hash = blake3.blake3
     abrir = abrir or _abrir_https
+    limite = time.monotonic() + SEGUNDOS_POR_PAQUETE
 
     with tempfile.TemporaryFile() as temporal:
         suma, leidos = calcular_hash(), 0
         try:
             with abrir(url) as flujo:
-                while bloque := flujo.read(1024 * 1024):
+                # `read1` vuelve con lo que haya llegado: `read(n)` esperaría a juntar n bytes aunque lleguen de uno en uno.
+                leer_trozo = getattr(flujo, "read1", flujo.read)
+                while bloque := leer_trozo(1024 * 1024):
+                    if time.monotonic() > limite:
+                        raise PaqueteIlegible(f"tarda más de {SEGUNDOS_POR_PAQUETE // 60} minutos en bajar.")
                     leidos += len(bloque)
                     if leidos > tamano:
                         raise PaqueteIlegible(f"pesa más de lo que dice el catálogo ({tamano} bytes).")
@@ -1560,9 +1604,48 @@ class RutasDelPaquete(list):
         self.hashes = set()
 
 
+def url_de_descarga_permitida(url, hosts=HOSTS_DE_DESCARGA) -> bool:
+    """La dirección es `https://<host>/…` con uno de `hosts`, sin usuario ni contraseña ni otro puerto que el 443."""
+    if not isinstance(url, str) or any(ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in url):
+        return False
+    try:
+        partes = urllib.parse.urlsplit(url)
+        puerto = partes.port
+    except ValueError:
+        return False
+    return (partes.scheme == "https" and partes.hostname in hosts and puerto in (None, 443)
+            and partes.username is None and partes.password is None)
+
+
+def url_de_paquete_permitida(url) -> bool:
+    """Un paquete solo se baja de las Releases de un repositorio de GitHub (las de su canal ya las mira
+    `sueltos.comprobar_paquetes`; esto vale para todos, también para el Dueño, que se salta aquella)."""
+    if not url_de_descarga_permitida(url, frozenset({HOST_DE_PAQUETES})):
+        return False
+    partes = urllib.parse.urlsplit(url)
+    return (not partes.query and not partes.fragment and "%" not in url
+            and re.fullmatch(r"/[^/]+/[^/]+/releases/download/[^/]+/[^/]+", partes.path) is not None
+            and not any(trozo in (".", "..") for trozo in partes.path.split("/")))
+
+
+class _RedireccionSegura(urllib.request.HTTPRedirectHandler):
+    """Solo sigue redirecciones a https y a los hosts de descarga de GitHub, y como mucho `REDIRECCIONES_MAXIMAS`."""
+    max_redirections = REDIRECCIONES_MAXIMAS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not url_de_descarga_permitida(newurl):
+            raise urllib.error.URLError(f"la descarga redirige a una dirección que no es de GitHub por https "
+                                        f"({urllib.parse.urlsplit(str(newurl)).hostname or 'sin host'})")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _abrir_https(url: str):
+    if not url_de_paquete_permitida(url):
+        raise urllib.error.URLError("solo se bajan paquetes de las Releases de GitHub (https://github.com/<dueño>/"
+                                    "<repositorio>/releases/download/…)")
     peticion = urllib.request.Request(url, headers={"User-Agent": "robot-permisos"})
-    return urllib.request.urlopen(peticion, timeout=60)
+    abridor = urllib.request.build_opener(_RedireccionSegura)
+    return abridor.open(peticion, timeout=SEGUNDOS_SIN_DATOS)
 
 
 def _comprobar_archivos(cambios, juegos_antes, permisos: Permisos) -> list:
@@ -1908,6 +1991,15 @@ def permisos_de(usuario: str, api, equipo: dict, propietarios=frozenset(), cuent
 # ────────────────────────────────────── GitHub y git (main) ──────────────────────────────────────
 
 MARCA = "<!-- robot-permisos -->"
+# La cuenta con la que comenta el robot (el token de Actions) y hasta cuántas páginas de 100 comentarios mira.
+AUTOR_ROBOT = "github-actions[bot]"
+PAGINAS_DE_COMENTARIOS = 30
+# Más archivos cambiados que esto no se miran uno a uno, sea quien sea (ni el Dueño): se rechaza antes de medirlos.
+TOPE_DURO_ARCHIVOS = 5000
+
+
+class PropuestaEnorme(Exception):
+    """La propuesta cambia más de `TOPE_DURO_ARCHIVOS` archivos."""
 
 
 def crear_api(repositorio: str, token: str):
@@ -2053,12 +2145,18 @@ def leer_propuesta(base: str, cabeza: str):
     cambios = []
     bruto = git("diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, arbol).stdout.decode()
     partes = bruto.split("\0")
+    cuantos = (len(partes) - 1) // 2
+    if cuantos > TOPE_DURO_ARCHIVOS:
+        raise PropuestaEnorme(f"La propuesta cambia {cuantos} archivos y el robot mira como mucho {TOPE_DURO_ARCHIVOS} "
+                              "(los de una persona, muchos menos): divídela en varias.")
+    filas = []
     for i in range(0, len(partes) - 1, 2):
         _, modo_nuevo, sha_antes, sha_despues, estado = partes[i].lstrip(":").split(" ")
-        ruta = partes[i + 1]
-        tamano = 0
-        if estado != "D":
-            tamano = int(git("cat-file", "-s", f"{arbol}:{ruta}").stdout.decode().strip())
+        filas.append((partes[i + 1], estado, modo_nuevo, sha_antes, sha_despues))
+    # Todos los tamaños con una sola orden de git, por el SHA del blob (no por la ruta: así da igual lo que lleve).
+    tamanos = tamanos_de_blobs(sorted({f[4] for f in filas if f[1] != "D"}))
+    for ruta, estado, modo_nuevo, sha_antes, sha_despues in filas:
+        tamano = 0 if estado == "D" else tamanos.get(sha_despues) or 0
         cambios.append(Cambio(ruta, estado[0], modo_nuevo, tamano, sha_antes, sha_despues))
 
     def leer(revision):
@@ -2095,6 +2193,21 @@ def leer_propuesta(base: str, cabeza: str):
     antes = leer(base)
     return (cambios, (antes.decode("utf-8", errors="replace") if antes is not None else None), leer(arbol), leer_archivo,
             leer_sueltos, listar_despues)
+
+
+def tamanos_de_blobs(shas) -> dict:
+    """{sha: bytes} de cada objeto, con un solo `git cat-file --batch-check` (None si no está: un submódulo)."""
+    shas = [s for s in shas if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", s)]
+    if not shas:
+        return {}
+    salida = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objectsize)"],
+                            input=("\n".join(shas) + "\n").encode(), capture_output=True, check=True).stdout.decode()
+    tamanos = dict.fromkeys(shas)
+    for linea in salida.splitlines():
+        trozos = linea.split()
+        if len(trozos) == 2 and trozos[0] in tamanos and trozos[1].isdigit():
+            tamanos[trozos[0]] = int(trozos[1])
+    return tamanos
 
 
 def tope_de_lectura(ruta: str) -> int:
@@ -2212,11 +2325,27 @@ def linea_segura(motivo: str) -> str:
     return "".join(salida)
 
 
+def _es_del_robot(comentario) -> bool:
+    """El comentario lo ha escrito este robot: empieza por la marca y lo firma `github-actions[bot]`. Cualquiera puede
+    copiar la marca en un comentario suyo; si el robot lo tomara por el propio, editaría el de otra cuenta."""
+    if not isinstance(comentario, dict) or not isinstance(comentario.get("user"), dict):
+        return False
+    return (comentario["user"].get("login") == AUTOR_ROBOT and isinstance(comentario.get("body"), str)
+            and comentario["body"].startswith(MARCA) and comentario.get("id") is not None)
+
+
 def comentar(api, numero: int, texto: str, solo_si_existe=False) -> None:
-    """Un único comentario del robot por propuesta: se crea la primera vez y después se va actualizando."""
+    """Un único comentario del robot por propuesta: se crea la primera vez y después se va actualizando. Se busca en
+    todas las páginas (de 100), hasta `PAGINAS_DE_COMENTARIOS`: con más comentarios que eso, se escribe uno nuevo."""
     cuerpo = f"{MARCA}\n{texto}"
-    comentarios = api("GET", f"/issues/{numero}/comments?per_page=100") or []
-    propio = next((c for c in comentarios if MARCA in (c.get("body") or "")), None)
+    propio = None
+    for pagina in range(1, PAGINAS_DE_COMENTARIOS + 1):
+        comentarios = api("GET", f"/issues/{numero}/comments?per_page=100&page={pagina}")
+        if not isinstance(comentarios, list):
+            break
+        propio = next((c for c in comentarios if _es_del_robot(c)), None)
+        if propio is not None or len(comentarios) < 100:
+            break
     if propio:
         api("PATCH", f"/issues/comments/{propio['id']}", {"body": cuerpo})
     elif not solo_si_existe:
@@ -2658,8 +2787,13 @@ def main() -> int:
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise RuntimeError(f"No se puede leer `{RUTA_PROHIBIDOS}` de `main`: {error}")
 
-    leido = leer_propuesta(base, cabeza)
-    if canales_roto and not permisos.es_dueno:
+    try:
+        leido, enorme = leer_propuesta(base, cabeza), None
+    except PropuestaEnorme as error:
+        leido, enorme = None, str(error)
+    if enorme:
+        motivos = [enorme]
+    elif canales_roto and not permisos.es_dueno:
         motivos = [f"Los miembros de los canales que hay en `main` no se pueden leer ({canales_roto}). Hasta que el "
                    "Dueño del programa lo arregle, el robot no acepta propuestas de nadie más."]
     elif leido is None:
@@ -2734,9 +2868,18 @@ def main() -> int:
         comentar(api, numero, texto)
         resumen(texto)
         return 1
+    avisar_fusionada()
     comentar(api, numero, aprobado + "\n\nPublicada. Los parcheadores la verán en unos minutos.", solo_si_existe=True)
     resumen(aprobado + "\n\nPublicada.")
     return 0
+
+
+def avisar_fusionada() -> None:
+    """Deja `fusionado=true` en las salidas del paso (`GITHUB_OUTPUT`): el trabajo `publicar` solo corre entonces."""
+    ruta = os.environ.get("GITHUB_OUTPUT")
+    if ruta:
+        with open(ruta, "a", encoding="utf-8") as archivo:
+            archivo.write("fusionado=true\n")
 
 
 def datos_de_fusion(cabeza: str, numero: int, titulo, sol, autor: str, autor_id: int) -> dict:

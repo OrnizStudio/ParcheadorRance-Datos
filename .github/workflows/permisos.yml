@@ -34,13 +34,15 @@ permissions: {}
 env:
   PYTHONDONTWRITEBYTECODE: '1'
 
-concurrency:
-  group: permisos-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   permisos:
     runs-on: ubuntu-latest
+    # Solo la comprobación de la misma propuesta se cancela si llega otro evento (otro commit, `edited`, `labeled`…).
+    # No va en todo el flujo: cancelaría también `fusionar` o `publicar` a medias de una ejecución anterior, y
+    # `catalogo.json` y `publicado` se quedarían viejos hasta la siguiente pasada. Esos dos tienen su propio grupo.
+    concurrency:
+      group: permisos-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     timeout-minutes: 20
     permissions:
       contents: read
@@ -48,12 +50,12 @@ jobs:
       # Leer las ejecuciones del robot sobre la propuesta: quién ha subido cada cambio (cuentas_de_la_propuesta).
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Instalar BLAKE3 (versión y hash fijados, con reintentos)
@@ -96,18 +98,22 @@ jobs:
       group: fusionar-datos
       cancel-in-progress: false
     timeout-minutes: 20
+    # `fusionado` = `true` solo si el robot ha fusionado la propuesta (permisos.py, avisar_fusionada): si no, `publicar`
+    # no corre (un borrador, una solicitud que espera al Dueño o un `main` que se ha movido no publican nada).
+    outputs:
+      fusionado: ${{ steps.fusionar.outputs.fusionado }}
     permissions:
       contents: write
       pull-requests: write
       # Leer las ejecuciones del robot sobre la propuesta: quién ha subido cada cambio (cuentas_de_la_propuesta).
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Instalar BLAKE3 (versión y hash fijados, con reintentos)
@@ -124,6 +130,7 @@ jobs:
       # Vuelve a comprobarla contra el `main` de este instante (por si otra propuesta se ha publicado
       # mientras tanto) y, si sigue pasando, la fusiona.
       - name: Volver a comprobar y publicar
+        id: fusionar
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMERO: ${{ github.event.pull_request.number }}
@@ -146,6 +153,7 @@ jobs:
   # aquí detrás. Solo lee `main`; no ejecuta nada de la propuesta.
   publicar:
     needs: fusionar
+    if: needs.fusionar.outputs.fusionado == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: publicar-datos
@@ -157,12 +165,12 @@ jobs:
       # La comprobación `permisos` en verde de la propuesta del catálogo regenerado (sale entera de `main`).
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Regenerar el catálogo y escribir la rama publicado
